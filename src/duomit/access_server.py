@@ -45,6 +45,11 @@ class AccessApplication:
             context.is_administrator,
         )
 
+    def _workflow_command_context(self, access_token, csrf_token):
+        """Workflow writes always need an authenticated, CSRF-verified session."""
+        require(self.workflow_store is not None, "Workflow service is unavailable")
+        return self.store.validate_csrf(access_token, csrf_token)
+
     def dispatch(self, method: str, path: str, data: dict | None = None, *,
                  access_token: str | None = None, csrf_token: str | None = None,
                  client_context: str = "browser") -> dict:
@@ -110,13 +115,57 @@ class AccessApplication:
             )
             return {"workflow_task": task.to_public_dict()}
         if method == "POST" and path == "tasks/accept":
-            require(self.workflow_store is not None, "Workflow service is unavailable")
-            context = self.store.validate_csrf(access_token, csrf_token)
+            context = self._workflow_command_context(access_token, csrf_token)
             fields(data, {"task_id", "expected_revision"})
             task = self.workflow_store.accept_assignment(
                 self._workflow_actor(context),
                 task_id=data["task_id"],
                 expected_revision=data["expected_revision"],
+            )
+            return {"workflow_task": task.to_public_dict()}
+        if method == "POST" and path == "tasks/decline":
+            context = self._workflow_command_context(access_token, csrf_token)
+            fields(data, {"task_id", "expected_revision", "reason"})
+            task = self.workflow_store.decline_assignment(
+                self._workflow_actor(context),
+                task_id=data["task_id"],
+                expected_revision=data["expected_revision"],
+                reason=data["reason"],
+            )
+            return {"workflow_task": task.to_public_dict()}
+        if method == "POST" and path == "tasks/submit":
+            context = self._workflow_command_context(access_token, csrf_token)
+            fields(data, {"task_id", "expected_revision", "result_summary"})
+            task = self.workflow_store.submit_task_result(
+                self._workflow_actor(context),
+                task_id=data["task_id"],
+                expected_revision=data["expected_revision"],
+                result_summary=data["result_summary"],
+            )
+            return {"workflow_task": task.to_public_dict()}
+        if method == "GET" and path == "workflows":
+            require(self.workflow_store is not None, "Workflow service is unavailable")
+            context = self.store.authenticate(access_token)
+            return self.workflow_store.workflow_overview(self._workflow_actor(context))
+        if method == "POST" and path == "workflows/tasks/verify":
+            context = self._workflow_command_context(access_token, csrf_token)
+            fields(data, {"task_id", "expected_revision", "decision"}, {"note"})
+            task = self.workflow_store.verify_task_result(
+                self._workflow_actor(context),
+                task_id=data["task_id"],
+                expected_revision=data["expected_revision"],
+                decision=data["decision"],
+                note=data.get("note"),
+            )
+            return {"workflow_task": task.to_public_dict()}
+        if method == "POST" and path == "workflows/tasks/reassign":
+            context = self._workflow_command_context(access_token, csrf_token)
+            fields(data, {"task_id", "expected_revision", "assignee_membership_id"})
+            task = self.workflow_store.reassign_task(
+                self._workflow_actor(context),
+                task_id=data["task_id"],
+                expected_revision=data["expected_revision"],
+                assignee_membership_id=data["assignee_membership_id"],
             )
             return {"workflow_task": task.to_public_dict()}
         if method == "GET" and path == "account":
@@ -326,6 +375,7 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
                 "CONFLICT": 409,
                 "BOOTSTRAP_CLOSED": 409,
                 "INVITATION_INVALID": 400,
+                "INVALID_ASSIGNMENT": 422,
                 "REAUTHENTICATION_REQUIRED": 401,
             }
             self._json(statuses.get(error.code, 400),

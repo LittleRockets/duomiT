@@ -68,6 +68,8 @@ class AccessHttpTests(unittest.TestCase):
         status, headers, page = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("进入组织，而不是进入一个容器".encode("utf-8"), page)
+        self.assertIn('id="workflows-page"'.encode("utf-8"), page)
+        self.assertIn('"tasks/decline"'.encode("utf-8"), page)
         self.assertIn("frame-ancestors 'none'", dict(headers)["Content-Security-Policy"])
 
         login, cookie = self.login()
@@ -320,6 +322,105 @@ class AccessHttpTests(unittest.TestCase):
         )
         self.assertEqual(status, 403)
         self.assertEqual(json.loads(body)["code"], "FORBIDDEN")
+
+    def post(self, path, payload, login):
+        data, cookie = login
+        headers = {"Content-Type": "application/json", "Cookie": cookie,
+                   "X-Duomit-CSRF": data["csrf_token"]}
+        status, _, body = self.request("POST", path, json.dumps(payload), headers)
+        return status, json.loads(body)
+
+    def test_full_task_command_journey_between_admin_entry_and_workbench(self):
+        owner = self.login()
+        members = {}
+        for name in ("member", "second"):
+            status, body = self.post("/api/admin/members", {
+                "login_name": f"{name}@example.com", "display_name": name.title(),
+                "password": f"{name.title()}-password-2026", "account_type": "member",
+            }, owner)
+            self.assertEqual(status, 200)
+            members[name] = body["member"]["membership_id"]
+        status, body = self.post("/api/workflows/start", {
+            "title": "季度复盘", "objective": "形成复盘结论",
+            "first_task_title": "汇总指标", "expected_result": "指标表",
+            "assignee_membership_id": members["member"],
+        }, owner)
+        self.assertEqual(status, 200)
+        task = body["workflow_task"]
+        member = self.login("member@example.com", "Member-password-2026")
+        second = self.login("second@example.com", "Second-password-2026")
+
+        status, _, _ = self.request("GET", "/api/workflows", headers={"Cookie": member[1]})
+        self.assertEqual(status, 403)
+        status, _ = self.post("/api/tasks/decline", {
+            "task_id": task["task_id"], "expected_revision": 1, "reason": "冲突",
+        }, second)
+        self.assertEqual(status, 403)
+        status, body = self.post("/api/tasks/decline", {
+            "task_id": task["task_id"], "expected_revision": 1, "reason": "本周排满",
+        }, member)
+        self.assertEqual((status, body["workflow_task"]["state"]), (200, "declined"))
+
+        status, _, raw = self.request("GET", "/api/workflows", headers={"Cookie": owner[1]})
+        overview = json.loads(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual(overview["summary"]["needs_reassignment"], 1)
+        self.assertEqual(overview["workflows"][0]["tasks"][0]["decline_reason"], "本周排满")
+        status, body = self.post("/api/workflows/tasks/reassign", {
+            "task_id": task["task_id"], "expected_revision": 2,
+            "assignee_membership_id": members["second"],
+        }, owner)
+        self.assertEqual((status, body["workflow_task"]["revision"]), (200, 3))
+
+        status, body = self.post("/api/tasks/accept", {
+            "task_id": task["task_id"], "expected_revision": 3,
+        }, second)
+        self.assertEqual(status, 200)
+        status, body = self.post("/api/tasks/accept", {
+            "task_id": task["task_id"], "expected_revision": 3,
+        }, second)
+        self.assertEqual((status, body["code"]), (409, "CONFLICT"))
+        status, _, _ = self.request(
+            "POST", "/api/tasks/submit",
+            json.dumps({"task_id": task["task_id"], "expected_revision": 4,
+                        "result_summary": "No CSRF"}),
+            {"Content-Type": "application/json", "Cookie": second[1]},
+        )
+        self.assertEqual(status, 403)
+        status, body = self.post("/api/tasks/submit", {
+            "task_id": task["task_id"], "expected_revision": 4,
+            "result_summary": "指标表已上传",
+        }, second)
+        self.assertEqual((status, body["workflow_task"]["state"]), (200, "submitted"))
+        status, body = self.post("/api/workflows/tasks/verify", {
+            "task_id": task["task_id"], "expected_revision": 5, "decision": "approve",
+        }, second)
+        self.assertEqual(status, 403)
+        status, body = self.post("/api/workflows/tasks/verify", {
+            "task_id": task["task_id"], "expected_revision": 5, "decision": "rework",
+            "note": "补充环比",
+        }, owner)
+        self.assertEqual((status, body["workflow_task"]["state"]), (200, "accepted"))
+        status, _, raw = self.request("GET", "/api/workbench", headers={"Cookie": second[1]})
+        self.assertEqual(json.loads(raw)["tasks"][0]["review_note"], "补充环比")
+        self.post("/api/tasks/submit", {
+            "task_id": task["task_id"], "expected_revision": 6, "result_summary": "已补充",
+        }, second)
+        status, body = self.post("/api/workflows/tasks/verify", {
+            "task_id": task["task_id"], "expected_revision": 7, "decision": "approve",
+            "note": "",
+        }, owner)
+        self.assertEqual((status, body["workflow_task"]["state"]), (200, "completed"))
+        status, _, raw = self.request("GET", "/api/workflows", headers={"Cookie": owner[1]})
+        self.assertEqual(json.loads(raw)["workflows"][0]["state"], "completed")
+
+    def test_assignment_to_unknown_member_is_unprocessable(self):
+        owner = self.login()
+        status, body = self.post("/api/workflows/start", {
+            "title": "X", "objective": "Y", "first_task_title": "Z",
+            "expected_result": "W", "assignee_membership_id": "missing-member",
+        }, owner)
+        self.assertEqual((status, body["code"]), (422, "INVALID_ASSIGNMENT"))
 
 
 if __name__ == "__main__":
