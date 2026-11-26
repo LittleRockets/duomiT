@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -125,6 +126,168 @@ class WorkflowLifecycleTests(unittest.TestCase):
         with self.assertRaises(DuomitError) as error:
             self.start()
         self.assertEqual(error.exception.code, "INVALID_ASSIGNMENT")
+
+    def owner_grant(self):
+        return self.access.login(
+            organization_id="organization-one",
+            login_name="owner@example.com",
+            password="Owner-password-2026",
+        )
+
+    def second_member(self):
+        member = self.access.create_member(
+            self.owner_grant().access_token,
+            login_name="second@example.com",
+            display_name="Second",
+            password="Second-password-2026",
+        )
+        return WorkflowActor("organization-one", member.principal_id, member.membership_id)
+
+    def assertCode(self, code, function, **kwargs):
+        with self.assertRaises(DuomitError) as error:
+            function(**kwargs)
+        self.assertEqual(error.exception.code, code)
+
+    def test_assignee_declines_and_manager_reassigns_responsibility(self):
+        task = self.start()
+        self.assertCode("FORBIDDEN", self.workflow.decline_assignment, actor=self.owner,
+                        task_id=task.task_id, expected_revision=1, reason="Not mine")
+        self.assertCode("INVALID_CONTRACT", self.workflow.decline_assignment,
+                        actor=self.member, task_id=task.task_id, expected_revision=1,
+                        reason="   ")
+        declined = self.workflow.decline_assignment(
+            self.member, task_id=task.task_id, expected_revision=1, reason="本周无法排期"
+        )
+        self.assertEqual((declined.state, declined.revision), ("declined", 2))
+        self.assertEqual(declined.decline_reason, "本周无法排期")
+        self.assertEqual(self.workflow.workbench(self.member)["tasks"], [])
+        overview = self.workflow.workflow_overview(self.owner)
+        self.assertEqual(overview["summary"]["needs_reassignment"], 1)
+        self.assertEqual(overview["workflows"][0]["tasks"][0]["assignee_display_name"], "Member")
+        self.assertCode("FORBIDDEN", self.workflow.workflow_overview, actor=self.member)
+
+        second = self.second_member()
+        self.assertCode("FORBIDDEN", self.workflow.reassign_task, actor=self.member,
+                        task_id=task.task_id, expected_revision=2,
+                        assignee_membership_id=second.membership_id)
+        self.assertCode("CONFLICT", self.workflow.reassign_task, actor=self.owner,
+                        task_id=task.task_id, expected_revision=1,
+                        assignee_membership_id=second.membership_id)
+        offered = self.workflow.reassign_task(
+            self.owner, task_id=task.task_id, expected_revision=2,
+            assignee_membership_id=second.membership_id,
+        )
+        self.assertEqual((offered.state, offered.revision), ("offered", 3))
+        self.assertIsNone(offered.decline_reason)
+        self.assertEqual(self.workflow.workbench(second)["summary"]["pending_decisions"], 1)
+        self.assertEqual(
+            [event["event_type"] for event in self.workflow.list_events(self.owner, task.workflow_id)],
+            ["workflow.started", "workflow.task_offered", "workflow.task_declined",
+             "workflow.task_reassigned"],
+        )
+
+    def test_submitted_result_requires_independent_verification_before_completion(self):
+        task = self.start()
+        self.assertCode("CONFLICT", self.workflow.submit_task_result, actor=self.member,
+                        task_id=task.task_id, expected_revision=1, result_summary="Early")
+        accepted = self.workflow.accept_assignment(
+            self.member, task_id=task.task_id, expected_revision=1
+        )
+        self.assertCode("FORBIDDEN", self.workflow.submit_task_result, actor=self.owner,
+                        task_id=task.task_id, expected_revision=accepted.revision,
+                        result_summary="Not assignee")
+        submitted = self.workflow.submit_task_result(
+            self.member, task_id=task.task_id, expected_revision=accepted.revision,
+            result_summary="清单已覆盖 12 个验收项",
+        )
+        self.assertEqual((submitted.state, submitted.revision), ("submitted", 3))
+        self.assertEqual(self.workflow.workbench(self.member)["summary"]["deliveries"], 1)
+        self.assertCode("FORBIDDEN", self.workflow.verify_task_result, actor=self.member,
+                        task_id=task.task_id, expected_revision=3, decision="approve")
+        self.assertCode("INVALID_CONTRACT", self.workflow.verify_task_result,
+                        actor=self.owner, task_id=task.task_id, expected_revision=3,
+                        decision="rework")
+        self.assertCode("INVALID_CONTRACT", self.workflow.verify_task_result,
+                        actor=self.owner, task_id=task.task_id, expected_revision=3,
+                        decision="complete")
+        rework = self.workflow.verify_task_result(
+            self.owner, task_id=task.task_id, expected_revision=3, decision="rework",
+            note="补充签收人",
+        )
+        self.assertEqual((rework.state, rework.review_note), ("accepted", "补充签收人"))
+        resubmitted = self.workflow.submit_task_result(
+            self.member, task_id=task.task_id, expected_revision=rework.revision,
+            result_summary="已补充签收人",
+        )
+        completed = self.workflow.verify_task_result(
+            self.owner, task_id=task.task_id, expected_revision=resubmitted.revision,
+            decision="approve",
+        )
+        self.assertEqual(completed.state, "completed")
+        self.assertCode("CONFLICT", self.workflow.verify_task_result, actor=self.owner,
+                        task_id=task.task_id, expected_revision=resubmitted.revision,
+                        decision="approve")
+        self.assertEqual(self.workflow.workbench(self.member)["tasks"], [])
+        overview = self.workflow.workflow_overview(self.owner)
+        self.assertEqual(overview["workflows"][0]["state"], "completed")
+        self.assertEqual(overview["summary"]["active_workflows"], 0)
+        events = self.workflow.list_events(self.owner, task.workflow_id)
+        self.assertEqual([event["sequence"] for event in events], list(range(1, 9)))
+        self.assertEqual(events[-1]["event_type"], "workflow.completed")
+        self.assertEqual(events[-2]["event_type"], "workflow.task_result_verified")
+
+    def test_assignee_manager_cannot_verify_own_result(self):
+        task = self.workflow.start_workflow(
+            self.owner, title="Self", objective="Self-check", first_task_title="Do",
+            expected_result="Done", assignee_membership_id=self.owner.membership_id,
+        )
+        self.workflow.accept_assignment(self.owner, task_id=task.task_id, expected_revision=1)
+        self.workflow.submit_task_result(self.owner, task_id=task.task_id,
+                                         expected_revision=2, result_summary="Done")
+        self.assertCode("FORBIDDEN", self.workflow.verify_task_result, actor=self.owner,
+                        task_id=task.task_id, expected_revision=3, decision="approve")
+
+    def test_accepted_work_of_suspended_member_can_be_reassigned(self):
+        task = self.start()
+        self.workflow.accept_assignment(self.member, task_id=task.task_id, expected_revision=1)
+        second = self.second_member()
+        self.assertCode("CONFLICT", self.workflow.reassign_task, actor=self.owner,
+                        task_id=task.task_id, expected_revision=2,
+                        assignee_membership_id=second.membership_id)
+        self.access.set_membership_state(
+            self.owner_grant().access_token, self.member.membership_id, "suspended"
+        )
+        self.assertEqual(
+            self.workflow.workflow_overview(self.owner)["summary"]["needs_reassignment"], 1
+        )
+        moved = self.workflow.reassign_task(
+            self.owner, task_id=task.task_id, expected_revision=2,
+            assignee_membership_id=second.membership_id,
+        )
+        self.assertEqual((moved.state, moved.assignee_membership_id),
+                         ("offered", second.membership_id))
+
+    def test_events_are_visible_only_to_managers_and_participants(self):
+        task = self.start()
+        self.assertEqual(len(self.workflow.list_events(self.member, task.workflow_id)), 2)
+        outsider = self.second_member()
+        self.assertCode("NOT_FOUND", self.workflow.list_events, actor=outsider,
+                        workflow_id=task.workflow_id)
+
+    def test_first_slice_database_is_migrated_additively(self):
+        database = Path(self.temp.name) / "legacy.sqlite3"
+        connection = sqlite3.connect(database)
+        connection.execute("""CREATE TABLE workflow_tasks (task_id TEXT PRIMARY KEY,
+            workflow_id TEXT NOT NULL, organization_id TEXT NOT NULL, title TEXT NOT NULL,
+            expected_result TEXT NOT NULL, assignee_membership_id TEXT NOT NULL,
+            state TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL)""")
+        connection.close()
+        WorkflowLifecycleStore(database).close()
+        connection = sqlite3.connect(database)
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_tasks)")}
+        connection.close()
+        self.assertTrue({"result_summary", "review_note", "decline_reason"} <= columns)
 
 
 if __name__ == "__main__":
