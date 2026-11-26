@@ -8,12 +8,13 @@
 
 <p>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-087E79.svg" alt="Apache-2.0 许可证" /></a>
-  <a href="#运行要求"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.11+" /></a>
+  <a href="#运行要求"><img src="https://img.shields.io/badge/python-3.14%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.14+" /></a>
+  <a href="./docs/DEVELOPMENT_STRATEGY.zh-CN.md#技术栈决策基线"><img src="https://img.shields.io/badge/target-controlled%20polyglot-6D5BD0.svg" alt="目标为受控多语言架构" /></a>
   <a href="#项目状态"><img src="https://img.shields.io/badge/status-early%20development-D99A2B.svg" alt="早期开发" /></a>
 </p>
 
 <p><a href="./README.md">English</a> · <a href="./README.zh-CN.md"><strong>简体中文</strong></a></p>
-<p><a href="#快速开始">快速开始</a> · <a href="#核心原则">核心原则</a> · <a href="#当前能力">当前能力</a> · <a href="#模型连接">模型连接</a> · <a href="#项目状态">项目状态</a></p>
+<p><a href="./docs/CORE_FRAMEWORK.zh-CN.md"><strong>核心框架与开发纲领</strong></a> · <a href="./docs/DEVELOPMENT_STRATEGY.zh-CN.md"><strong>开发策略与阶段计划</strong></a> · <a href="#快速开始">快速开始</a> · <a href="#核心原则">核心原则</a> · <a href="#当前能力">当前能力</a> · <a href="#项目状态">项目状态</a></p>
 
 </div>
 
@@ -21,14 +22,20 @@
 
 **duomiT** 是面向组织工作的本机优先 Builder。它把成员目标转化为可审阅、可版本化的规划对象，并将身份、资源访问、人工确认与未来执行的边界保持明确。
 
+> 项目正在进入智能组织运行系统的架构重构阶段。产品与架构决策以[《duomiT 智能组织核心框架与开发纲领》](./docs/CORE_FRAMEWORK.zh-CN.md)为准，开发顺序、阶段门禁和可视化验收以[《duomiT 开发策略与阶段执行计划》](./docs/DEVELOPMENT_STRATEGY.zh-CN.md)为准；当前实现作为探索性参考，不构成新架构约束。
+
+当前仓库主要是 Python 3.14+ 参考实现，并不代表生产系统采用全 Python。目标技术栈是受控的多语言架构：TypeScript/React/Vite 负责 Web，Go 负责控制面与确定性权威服务，Python 3.14+ 负责 Need、Builder 和经验智能，Rust 负责沙盒执行节点；PostgreSQL、S3 兼容对象存储、可替换通信适配器和 OCI 沙盒按阶段引入。详细边界见开发策略中的“技术栈决策基线”。
+
 LLM 是建议型 API 集成，不拥有权限。模型可以返回候选内容；duomiT 负责校验、固定相关版本，并且不会仅因模型建议就授予权限或改变运行状态。
 
 ## 快速开始
 
 ### 运行要求
 
-- Python 3.11 或更高版本
+- Python 3.14 或更高版本
 - 当前参考实现没有运行时第三方依赖
+
+以上要求仅用于运行当前参考实现，不是未来前端、控制面、沙盒和数据库的统一技术要求。
 
 ```powershell
 git clone https://github.com/LittleRockets/duomiT.git
@@ -38,6 +45,23 @@ python -m duomit --model sequential
 ```
 
 该命令使用确定性的离线参考模型，不需要 API 密钥。
+
+### 组织登录模块
+
+当前 P2 增量提供一次性 Owner 初始化、限时邀请的生成/撤销/重新签发、员工自行设置与修改密码、统一登录入口、角色分流、短期 Access Session、安全续期与双 Token 轮换、本人会话清单、单独退出其他设备、密码变更后全设备会话撤销、成员暂停和追加式身份审计。管理员与普通用户使用同一入口与账户安全页，权限由当前 Organization Membership 与 Role Binding 决定。
+
+```powershell
+$env:PYTHONPATH = "src"
+$env:DUOMIT_BOOTSTRAP_PASSWORD = "请替换为至少 12 位的初始密码"
+python -m duomit.access_server --database build/access.sqlite3 --bootstrap-owner `
+  --deployment-id company-deployment --organization-id company-organization `
+  --organization-name "示例企业" --login-name owner@example.com --display-name "组织所有者"
+
+Remove-Item Env:DUOMIT_BOOTSTRAP_PASSWORD
+python -m duomit.access_server --database build/access.sqlite3 --port 8780
+```
+
+随后访问 `http://127.0.0.1:8780/`。该入口是本地可视化验证适配器；企业部署必须放在配置正确的 TLS 网关之后，并启用 `--secure-cookie` 与正确的 `--public-origin`。
 
 ## 核心原则
 
@@ -54,7 +78,7 @@ python -m duomit --model sequential
 | 范围 | 已提供的参考能力 |
 | --- | --- |
 | **基础契约** | 版本化组织上下文、不可变引用、脱敏事件、Schema 兼容性检查与持久化配置快照。 |
-| **组织身份** | 成员、设备、会话持久化绑定；过期、暂停与撤销会阻断会话。 |
+| **组织身份** | 一次性 Owner 初始化、限时一次性成员邀请的生成/撤销/重新签发、自行设密与修改密码、管理员与普通成员统一登录、Membership 与 Role Binding 授权、带绝对重新认证上限的短期 Access Session 安全续期、本人会话清单与单设备退出、密码变更后全设备会话撤销、退出与撤权即时失效、登录限速和追加式身份审计。 |
 | **本机工作区** | 组织范围内的本机 Project/Task 录入路径。 |
 | **任务规划输入** | 不可变 TaskRevision、交付物与 blocking 验收门槛、乐观并发校验。 |
 | **任务材料** | 不可变 Artifact、精确版本 ResourceGrant、撤权复核与 ContextPackage 引用。 |

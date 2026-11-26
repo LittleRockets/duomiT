@@ -18,7 +18,6 @@ from .models import IndependentModel, SequentialModel
 from .planning import ReferencePlanner
 from .registry import Capability, DomainRegistry
 from .foundation import OrganizationContext
-from .desktop_app import launch_native_desktop
 from .workspace import LocalWorkspace
 
 
@@ -179,6 +178,8 @@ def _workspace(args):
 
 def _native_desktop(args):
     """Explicit local test entry point; production identity is wired in a later adapter."""
+    from .desktop_app import launch_native_desktop
+
     context = OrganizationContext("local-org", "local-member", "local-member", "local-device",
                                   "local-session", "local-request", "local-trace", 1)
     launch_native_desktop(args.desktop_workspace_database, context, args.desktop_project)

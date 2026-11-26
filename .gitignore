@@ -1,5 +1,10 @@
 # Local architecture discussions and development process documents
-/docs/
+/docs/*
+!/docs/CORE_FRAMEWORK.zh-CN.md
+!/docs/DEVELOPMENT_STRATEGY.zh-CN.md
+!/docs/UI_DESIGN_GUIDE.zh-CN.md
+!/docs/adr/
+!/docs/adr/*.md
 
 # Original design input (kept locally; README is the public entry point)
 /Intelligent_Organization_Framework_v0.3_Complete.docx
