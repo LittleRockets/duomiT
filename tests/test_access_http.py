@@ -1,0 +1,326 @@
+from contextlib import closing
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import tempfile
+from threading import Thread
+import unittest
+
+from duomit.access_control import OrganizationAccessStore
+from duomit.access_server import create_access_server
+
+
+class AccessHttpTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(__file__).resolve().parents[1] / "build" / "tmp"
+        root.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=root)
+        self.addCleanup(self.temp.cleanup)
+        database = Path(self.temp.name) / "access.sqlite3"
+        store = OrganizationAccessStore(database)
+        store.bootstrap_owner(
+            deployment_id="deployment-one",
+            organization_id="organization-one",
+            organization_name="Example Organization",
+            login_name="owner@example.com",
+            display_name="Organization Owner",
+            password="Owner-password-2026",
+        )
+        store.close()
+        self.server = create_access_server(database, port=0)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop_server)
+        self.port = self.server.server_port
+        self.origin = f"http://127.0.0.1:{self.port}"
+
+    def _stop_server(self):
+        self.server.shutdown()
+        self.thread.join(timeout=3)
+        self.server.server_close()
+
+    def request(self, method, path, body=None, headers=None):
+        request_headers = {"Origin": self.origin}
+        request_headers.update(headers or {})
+        with closing(HTTPConnection("127.0.0.1", self.port, timeout=5)) as connection:
+            connection.request(method, path, body=body, headers=request_headers)
+            response = connection.getresponse()
+            return response.status, response.getheaders(), response.read()
+
+    def login(self, login_name="owner@example.com", password="Owner-password-2026"):
+        status, headers, body = self.request(
+            "POST", "/api/login",
+            json.dumps({"organization_id": "organization-one",
+                        "login_name": login_name, "password": password}),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        cookie_headers = [value for name, value in headers if name.lower() == "set-cookie"]
+        self.assertEqual(len(cookie_headers), 2)
+        session_cookie = next(value.split(";", 1)[0] for value in cookie_headers
+                              if value.startswith("duomit_access="))
+        csrf_cookie = next(value.split(";", 1)[0] for value in cookie_headers
+                           if value.startswith("duomit_csrf="))
+        return data, f"{session_cookie}; {csrf_cookie}"
+
+    def test_page_login_refresh_and_admin_mutation_use_protected_cookies(self):
+        status, headers, page = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("进入组织，而不是进入一个容器".encode("utf-8"), page)
+        self.assertIn("frame-ancestors 'none'", dict(headers)["Content-Security-Policy"])
+
+        login, cookie = self.login()
+        self.assertEqual(login["destination"], "admin")
+        csrf = login["csrf_token"]
+        status, _, body = self.request("GET", "/api/session", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["session"]["is_administrator"])
+
+        status, _, body = self.request(
+            "POST", "/api/admin/members",
+            json.dumps({"login_name": "member@example.com", "display_name": "Member",
+                        "password": "Member-password-2026", "account_type": "member"}),
+            {"Content-Type": "application/json", "Cookie": cookie,
+             "X-Duomit-CSRF": csrf},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["member"]["roles"], ["member"])
+
+    def test_member_cookie_cannot_enter_admin_api(self):
+        owner, owner_cookie = self.login()
+        self.request(
+            "POST", "/api/admin/members",
+            json.dumps({"login_name": "member@example.com", "display_name": "Member",
+                        "password": "Member-password-2026", "account_type": "member"}),
+            {"Content-Type": "application/json", "Cookie": owner_cookie,
+             "X-Duomit-CSRF": owner["csrf_token"]},
+        )
+        member, member_cookie = self.login("member@example.com", "Member-password-2026")
+        self.assertEqual(member["destination"], "workbench")
+        status, _, body = self.request(
+            "GET", "/api/admin/members", headers={"Cookie": member_cookie}
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(body)["code"], "FORBIDDEN")
+
+    def test_wrong_origin_and_missing_csrf_are_rejected(self):
+        owner, cookie = self.login()
+        payload = json.dumps({"login_name": "member@example.com", "display_name": "Member",
+                              "password": "Member-password-2026", "account_type": "member"})
+        status, _, _ = self.request(
+            "POST", "/api/admin/members", payload,
+            {"Content-Type": "application/json", "Cookie": cookie},
+        )
+        self.assertEqual(status, 403)
+        status, _, _ = self.request(
+            "POST", "/api/admin/members", payload,
+            {"Content-Type": "application/json", "Cookie": cookie,
+             "X-Duomit-CSRF": owner["csrf_token"], "Origin": "https://attacker.invalid"},
+        )
+        self.assertEqual(status, 403)
+
+    def test_invitation_activation_uses_one_time_token(self):
+        owner, cookie = self.login()
+        status, _, body = self.request(
+            "POST", "/api/admin/invitations",
+            json.dumps({"login_name": "invited@example.com",
+                        "display_name": "Invited Member", "account_type": "member"}),
+            {"Content-Type": "application/json", "Cookie": cookie,
+             "X-Duomit-CSRF": owner["csrf_token"]},
+        )
+        self.assertEqual(status, 200)
+        token = json.loads(body)["invitation"]["activation_token"]
+        activation = json.dumps({
+            "activation_token": token,
+            "password": "Invited-password-2026",
+        })
+        status, _, body = self.request(
+            "POST", "/api/activate", activation, {"Content-Type": "application/json"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["activated"])
+        status, _, body = self.request(
+            "POST", "/api/activate", activation, {"Content-Type": "application/json"}
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body)["code"], "INVITATION_INVALID")
+
+    def test_invitation_can_be_revoked_and_reissued_over_http(self):
+        owner, cookie = self.login()
+        headers = {"Content-Type": "application/json", "Cookie": cookie,
+                   "X-Duomit-CSRF": owner["csrf_token"]}
+        status, _, body = self.request(
+            "POST", "/api/admin/invitations",
+            json.dumps({"login_name": "invited@example.com",
+                        "display_name": "Invited Member", "account_type": "member"}),
+            headers,
+        )
+        self.assertEqual(status, 200)
+        invitation = json.loads(body)["invitation"]
+        status, _, _ = self.request(
+            "POST", "/api/admin/invitations/revoke",
+            json.dumps({"invitation_id": invitation["invitation_id"]}), headers,
+        )
+        self.assertEqual(status, 200)
+        status, _, body = self.request(
+            "POST", "/api/admin/invitations/reissue",
+            json.dumps({"invitation_id": invitation["invitation_id"]}), headers,
+        )
+        self.assertEqual(status, 200)
+        replacement = json.loads(body)["invitation"]
+        self.assertNotEqual(replacement["activation_token"], invitation["activation_token"])
+
+    def test_password_change_clears_cookies_and_requires_new_login(self):
+        owner, cookie = self.login()
+        status, headers, body = self.request(
+            "POST", "/api/account/password",
+            json.dumps({"current_password": "Owner-password-2026",
+                        "new_password": "New-owner-password-2026"}),
+            {"Content-Type": "application/json", "Cookie": cookie,
+             "X-Duomit-CSRF": owner["csrf_token"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["reauthentication_required"])
+        cleared = [value for name, value in headers if name.lower() == "set-cookie"]
+        self.assertEqual(len(cleared), 2)
+        self.assertTrue(all("Max-Age=0" in value for value in cleared))
+        status, _, body = self.request("GET", "/api/account", headers={"Cookie": cookie})
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(body)["code"], "UNAUTHENTICATED")
+        login, _ = self.login(password="New-owner-password-2026")
+        self.assertEqual(login["destination"], "admin")
+
+    def test_account_can_list_and_revoke_another_browser_session(self):
+        first, first_cookie = self.login()
+        second, second_cookie = self.login()
+        status, _, body = self.request(
+            "GET", "/api/account/sessions",
+            headers={"Cookie": first_cookie, "User-Agent": "Mozilla/5.0 (Macintosh)"},
+        )
+        self.assertEqual(status, 200)
+        sessions = json.loads(body)["sessions"]
+        self.assertEqual(len(sessions), 2)
+        target = next(item for item in sessions if not item["is_current"])
+        status, headers, body = self.request(
+            "POST", "/api/account/sessions/revoke",
+            json.dumps({"session_id": target["session_id"]}),
+            {"Content-Type": "application/json", "Cookie": first_cookie,
+             "X-Duomit-CSRF": first["csrf_token"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["current_session_revoked"])
+        self.assertFalse(any("Max-Age=0" in value for name, value in headers
+                             if name.lower() == "set-cookie"))
+        status, _, _ = self.request(
+            "GET", "/api/account", headers={"Cookie": second_cookie}
+        )
+        self.assertEqual(status, 401)
+        current = next(item for item in sessions if item["is_current"])
+        status, headers, body = self.request(
+            "POST", "/api/account/sessions/revoke",
+            json.dumps({"session_id": current["session_id"]}),
+            {"Content-Type": "application/json", "Cookie": first_cookie,
+             "X-Duomit-CSRF": first["csrf_token"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["current_session_revoked"])
+        cleared = [value for name, value in headers if name.lower() == "set-cookie"]
+        self.assertEqual(len(cleared), 2)
+        self.assertTrue(all("Max-Age=0" in value for value in cleared))
+
+    def test_session_renewal_rotates_protected_cookies_and_rejects_old_cookie(self):
+        login, old_cookie = self.login()
+        status, headers, body = self.request(
+            "POST", "/api/session/renew", json.dumps({}),
+            {"Content-Type": "application/json", "Cookie": old_cookie,
+             "X-Duomit-CSRF": login["csrf_token"]},
+        )
+        self.assertEqual(status, 200)
+        renewed = json.loads(body)
+        self.assertTrue(renewed["renewed"])
+        self.assertNotEqual(renewed["csrf_token"], login["csrf_token"])
+        cookie_headers = [value for name, value in headers if name.lower() == "set-cookie"]
+        self.assertEqual(len(cookie_headers), 2)
+        session_cookie = next(value.split(";", 1)[0] for value in cookie_headers
+                              if value.startswith("duomit_access="))
+        csrf_cookie = next(value.split(";", 1)[0] for value in cookie_headers
+                           if value.startswith("duomit_csrf="))
+        new_cookie = f"{session_cookie}; {csrf_cookie}"
+        status, _, _ = self.request("GET", "/api/account", headers={"Cookie": old_cookie})
+        self.assertEqual(status, 401)
+        status, _, body = self.request(
+            "GET", "/api/account", headers={"Cookie": new_cookie}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["account"]["login_name"], "owner@example.com")
+
+    def test_workflow_task_reaches_member_workbench_and_is_accepted_by_command(self):
+        owner, owner_cookie = self.login()
+        owner_headers = {"Content-Type": "application/json", "Cookie": owner_cookie,
+                         "X-Duomit-CSRF": owner["csrf_token"]}
+        status, _, body = self.request(
+            "POST", "/api/admin/members",
+            json.dumps({"login_name": "member@example.com", "display_name": "Member",
+                        "password": "Member-password-2026", "account_type": "member"}),
+            owner_headers,
+        )
+        self.assertEqual(status, 200)
+        membership_id = json.loads(body)["member"]["membership_id"]
+        status, _, body = self.request(
+            "POST", "/api/workflows/start",
+            json.dumps({
+                "title": "客户交付准备",
+                "objective": "形成可验收的交付包",
+                "first_task_title": "整理交付清单",
+                "expected_result": "一份覆盖全部验收项的清单",
+                "assignee_membership_id": membership_id,
+            }),
+            owner_headers,
+        )
+        self.assertEqual(status, 200)
+        offered = json.loads(body)["workflow_task"]
+        self.assertEqual(offered["state"], "offered")
+        self.assertTrue(offered["workflow_id"])
+
+        member, member_cookie = self.login("member@example.com", "Member-password-2026")
+        status, _, body = self.request(
+            "GET", "/api/workbench", headers={"Cookie": member_cookie}
+        )
+        self.assertEqual(status, 200)
+        workbench = json.loads(body)
+        self.assertEqual(workbench["summary"]["pending_decisions"], 1)
+        self.assertEqual(workbench["tasks"][0]["workflow_id"], offered["workflow_id"])
+        status, _, body = self.request(
+            "POST", "/api/tasks/accept",
+            json.dumps({"task_id": offered["task_id"],
+                        "expected_revision": offered["revision"]}),
+            {"Content-Type": "application/json", "Cookie": member_cookie,
+             "X-Duomit-CSRF": member["csrf_token"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["workflow_task"]["state"], "accepted")
+        status, _, body = self.request(
+            "GET", "/api/workbench", headers={"Cookie": member_cookie}
+        )
+        self.assertEqual(status, 200)
+        summary = json.loads(body)["summary"]
+        self.assertEqual(summary["active_tasks"], 1)
+        self.assertEqual(summary["pending_decisions"], 0)
+
+        status, _, body = self.request(
+            "POST", "/api/workflows/start",
+            json.dumps({
+                "title": "Unauthorized", "objective": "Must fail",
+                "first_task_title": "Task", "expected_result": "Nothing",
+                "assignee_membership_id": membership_id,
+            }),
+            {"Content-Type": "application/json", "Cookie": member_cookie,
+             "X-Duomit-CSRF": member["csrf_token"]},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(body)["code"], "FORBIDDEN")
+
+
+if __name__ == "__main__":
+    unittest.main()

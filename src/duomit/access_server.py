@@ -1,0 +1,462 @@
+"""Local visual adapter for the organization login module.
+
+The HTTP adapter is intentionally thin: authentication, Membership checks and
+role authorization remain in :mod:`duomit.access_control`.  Production
+deployments must place it behind the configured TLS gateway.
+"""
+
+from __future__ import annotations
+
+import argparse
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+from urllib.parse import urlsplit
+
+from .access_control import (
+    OrganizationAccessStore,
+    ROLE_IDENTITY_ADMINISTRATOR,
+    ROLE_MEMBER,
+)
+from .contracts import fields, strict_json
+from .errors import DuomitError, require
+from .workflow_lifecycle import WorkflowActor, WorkflowLifecycleStore
+
+
+_COOKIE_NAME = "duomit_access"
+_CSRF_COOKIE_NAME = "duomit_csrf"
+
+
+class AccessApplication:
+    def __init__(self, store: OrganizationAccessStore,
+                 workflow_store: WorkflowLifecycleStore | None = None):
+        self.store = store
+        self.workflow_store = workflow_store
+
+    @staticmethod
+    def _workflow_actor(context) -> WorkflowActor:
+        return WorkflowActor(
+            context.organization_id,
+            context.principal_id,
+            context.membership_id,
+            context.is_administrator,
+        )
+
+    def dispatch(self, method: str, path: str, data: dict | None = None, *,
+                 access_token: str | None = None, csrf_token: str | None = None,
+                 client_context: str = "browser") -> dict:
+        data = data or {}
+        if method == "GET" and path == "status":
+            return self.store.deployment_status()
+        if method == "POST" and path == "login":
+            fields(data, {"organization_id", "login_name", "password"})
+            grant = self.store.login(
+                organization_id=data["organization_id"],
+                login_name=data["login_name"],
+                password=data["password"],
+                client_context=client_context,
+            )
+            return {
+                "access_token": grant.access_token,
+                "csrf_token": grant.csrf_token,
+                "session": grant.context.to_public_dict(),
+                "destination": "admin" if grant.context.is_administrator else "workbench",
+            }
+        if method == "GET" and path == "session":
+            context = self.store.authenticate(access_token)
+            return {"session": context.to_public_dict(),
+                    "destination": "admin" if context.is_administrator else "workbench"}
+        if method == "POST" and path == "session/renew":
+            self.store.validate_csrf(access_token, csrf_token)
+            fields(data, set())
+            grant = self.store.renew_session(access_token)
+            return {
+                "access_token": grant.access_token,
+                "csrf_token": grant.csrf_token,
+                "session": grant.context.to_public_dict(),
+                "renewed": True,
+            }
+        if method == "GET" and path == "workbench":
+            context = self.store.authenticate(access_token)
+            if self.workflow_store is not None:
+                projection = self.workflow_store.workbench(self._workflow_actor(context))
+                return {
+                    "session": context.to_public_dict(),
+                    **projection,
+                    "message": ("尚无分配给你的 Workflow Task。"
+                                if not projection["tasks"] else
+                                "所有任务都属于 Workflow，并通过 Command 改变状态。"),
+                }
+            return {
+                "session": context.to_public_dict(),
+                "summary": {"active_tasks": 0, "pending_decisions": 0, "deliveries": 0},
+                "message": "工作台投影将在 Workflow 与 Task 阶段接入。",
+            }
+        if method == "POST" and path == "workflows/start":
+            require(self.workflow_store is not None, "Workflow service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"title", "objective", "first_task_title",
+                          "expected_result", "assignee_membership_id"})
+            task = self.workflow_store.start_workflow(
+                self._workflow_actor(context),
+                title=data["title"],
+                objective=data["objective"],
+                first_task_title=data["first_task_title"],
+                expected_result=data["expected_result"],
+                assignee_membership_id=data["assignee_membership_id"],
+            )
+            return {"workflow_task": task.to_public_dict()}
+        if method == "POST" and path == "tasks/accept":
+            require(self.workflow_store is not None, "Workflow service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"task_id", "expected_revision"})
+            task = self.workflow_store.accept_assignment(
+                self._workflow_actor(context),
+                task_id=data["task_id"],
+                expected_revision=data["expected_revision"],
+            )
+            return {"workflow_task": task.to_public_dict()}
+        if method == "GET" and path == "account":
+            return {"account": self.store.account_summary(access_token)}
+        if method == "POST" and path == "account/password":
+            self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"current_password", "new_password"})
+            self.store.change_password(
+                access_token,
+                current_password=data["current_password"],
+                new_password=data["new_password"],
+            )
+            return {"password_changed": True, "reauthentication_required": True}
+        if method == "GET" and path == "account/sessions":
+            return {"sessions": self.store.list_sessions(access_token)}
+        if method == "POST" and path == "account/sessions/revoke":
+            self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"session_id"})
+            current = self.store.revoke_session(access_token, data["session_id"])
+            return {"revoked": True, "current_session_revoked": current}
+        if method == "GET" and path == "admin/members":
+            return {"members": self.store.list_members(access_token)}
+        if method == "GET" and path == "admin/invitations":
+            return {"invitations": self.store.list_invitations(access_token)}
+        if method == "POST" and path == "activate":
+            fields(data, {"activation_token", "password"})
+            member = self.store.accept_invitation(
+                data["activation_token"], password=data["password"]
+            )
+            return {"activated": True, "account": {
+                "organization_id": member.organization_id,
+                "login_name": member.login_name,
+                "display_name": member.display_name,
+            }}
+        if method == "POST" and path == "admin/invitations":
+            self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"login_name", "display_name", "account_type"})
+            require(data["account_type"] in ("member", "administrator"),
+                    "Invalid account type")
+            roles = ((ROLE_IDENTITY_ADMINISTRATOR, ROLE_MEMBER)
+                     if data["account_type"] == "administrator" else (ROLE_MEMBER,))
+            invitation = self.store.create_invitation(
+                access_token,
+                login_name=data["login_name"],
+                display_name=data["display_name"],
+                roles=roles,
+            )
+            return {"invitation": {
+                "invitation_id": invitation.invitation_id,
+                "organization_id": invitation.organization_id,
+                "login_name": invitation.login_name,
+                "display_name": invitation.display_name,
+                "roles": list(invitation.roles),
+                "activation_token": invitation.activation_token,
+                "expires_at": invitation.expires_at,
+            }}
+        if method == "POST" and path == "admin/invitations/revoke":
+            self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"invitation_id"})
+            self.store.revoke_invitation(access_token, data["invitation_id"])
+            return {"revoked": True}
+        if method == "POST" and path == "admin/invitations/reissue":
+            self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"invitation_id"})
+            invitation = self.store.reissue_invitation(
+                access_token, data["invitation_id"]
+            )
+            return {"invitation": {
+                "invitation_id": invitation.invitation_id,
+                "organization_id": invitation.organization_id,
+                "login_name": invitation.login_name,
+                "display_name": invitation.display_name,
+                "roles": list(invitation.roles),
+                "activation_token": invitation.activation_token,
+                "expires_at": invitation.expires_at,
+            }}
+        if method == "POST" and path == "admin/members":
+            self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"login_name", "display_name", "password", "account_type"})
+            require(data["account_type"] in ("member", "administrator"),
+                    "Invalid account type")
+            roles = ((ROLE_IDENTITY_ADMINISTRATOR, ROLE_MEMBER)
+                     if data["account_type"] == "administrator" else (ROLE_MEMBER,))
+            member = self.store.create_member(
+                access_token,
+                login_name=data["login_name"],
+                display_name=data["display_name"],
+                password=data["password"],
+                roles=roles,
+            )
+            return {"member": {
+                "principal_id": member.principal_id,
+                "membership_id": member.membership_id,
+                "organization_id": member.organization_id,
+                "login_name": member.login_name,
+                "display_name": member.display_name,
+                "roles": list(member.roles),
+            }}
+        if method == "POST" and path == "admin/membership-state":
+            self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"membership_id", "state"})
+            self.store.set_membership_state(access_token, data["membership_id"], data["state"])
+            return {"updated": True}
+        if method == "POST" and path == "logout":
+            self.store.validate_csrf(access_token, csrf_token)
+            self.store.logout(access_token)
+            return {"logged_out": True}
+        raise DuomitError("NOT_FOUND", "Route is not available")
+
+
+def _read_page() -> str:
+    return (Path(__file__).with_name("web") / "access.html").read_text(encoding="utf-8")
+
+
+def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port: int = 8780,
+                         public_origin: str | None = None, secure_cookie: bool = False):
+    store = OrganizationAccessStore(database)
+    workflow_store = WorkflowLifecycleStore(database)
+    application = AccessApplication(store, workflow_store)
+    page = _read_page()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "duomiT-access"
+
+        def log_message(self, *_):
+            pass
+
+        def _origin(self) -> str:
+            return public_origin or f"http://{self.headers.get('Host', '')}"
+
+        def _safe_request_source(self) -> bool:
+            host_header = self.headers.get("Host", "")
+            if public_origin:
+                expected_host = urlsplit(public_origin).netloc
+                if host_header != expected_host:
+                    return False
+            elif host_header not in {
+                f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"
+            }:
+                return False
+            origin = self.headers.get("Origin")
+            return origin is None or origin == self._origin()
+
+        def _security_headers(self, *, nonce: str | None = None) -> None:
+            policy = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+            if nonce:
+                policy += f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+            policy += "connect-src 'self'; img-src 'self'; form-action 'self'"
+            self.send_header("Content-Security-Policy", policy)
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+
+        def _json(self, status: int, body: dict, *, set_token: str | None = None,
+                  set_csrf: str | None = None,
+                  clear_cookie: bool = False) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            if set_token is not None:
+                attributes = "; Path=/; HttpOnly; SameSite=Strict; Max-Age=1800"
+                if secure_cookie:
+                    attributes += "; Secure"
+                self.send_header("Set-Cookie", f"{_COOKIE_NAME}={set_token}{attributes}")
+                csrf_attributes = "; Path=/; SameSite=Strict; Max-Age=1800"
+                if secure_cookie:
+                    csrf_attributes += "; Secure"
+                self.send_header("Set-Cookie",
+                                 f"{_CSRF_COOKIE_NAME}={set_csrf}{csrf_attributes}")
+            elif clear_cookie:
+                self.send_header("Set-Cookie",
+                                 f"{_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+                self.send_header("Set-Cookie",
+                                 f"{_CSRF_COOKIE_NAME}=; Path=/; SameSite=Strict; Max-Age=0")
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _access_token(self) -> str | None:
+            parsed = cookies.SimpleCookie()
+            try:
+                parsed.load(self.headers.get("Cookie", ""))
+            except cookies.CookieError:
+                return None
+            item = parsed.get(_COOKIE_NAME)
+            return item.value if item is not None else None
+
+        def _client_context(self) -> str:
+            user_agent = self.headers.get("User-Agent", "")
+            if "Mobile" in user_agent or "iPhone" in user_agent or "Android" in user_agent:
+                return "移动端浏览器"
+            if "Macintosh" in user_agent:
+                return "Mac 浏览器"
+            if "Windows" in user_agent:
+                return "Windows 浏览器"
+            if "Linux" in user_agent:
+                return "Linux 浏览器"
+            return "Web 浏览器"
+
+        def _error(self, error: DuomitError, *, clear_cookie: bool = False) -> None:
+            statuses = {
+                "INVALID_CONTRACT": 400,
+                "UNAUTHENTICATED": 401,
+                "FORBIDDEN": 403,
+                "NOT_FOUND": 404,
+                "CONFLICT": 409,
+                "BOOTSTRAP_CLOSED": 409,
+                "INVITATION_INVALID": 400,
+                "REAUTHENTICATION_REQUIRED": 401,
+            }
+            self._json(statuses.get(error.code, 400),
+                       {"code": error.code, "message": error.message},
+                       clear_cookie=clear_cookie)
+
+        def do_GET(self):
+            if not self._safe_request_source():
+                self._json(403, {"code": "FORBIDDEN", "message": "Request source is not allowed"})
+                return
+            path = urlsplit(self.path).path
+            if path == "/":
+                nonce = secrets.token_urlsafe(18)
+                raw = page.replace("__CSP_NONCE__", nonce).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self._security_headers(nonce=nonce)
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if not path.startswith("/api/"):
+                self._json(404, {"code": "NOT_FOUND", "message": "Route is not available"})
+                return
+            try:
+                result = application.dispatch(
+                    "GET", path[5:], access_token=self._access_token(),
+                    client_context=self._client_context(),
+                )
+                self._json(200, result)
+            except DuomitError as error:
+                self._error(error)
+
+        def do_POST(self):
+            if not self._safe_request_source():
+                self._json(403, {"code": "FORBIDDEN", "message": "Request source is not allowed"})
+                return
+            path = urlsplit(self.path).path
+            if not path.startswith("/api/"):
+                self._json(404, {"code": "NOT_FOUND", "message": "Route is not available"})
+                return
+            try:
+                require(self.headers.get("Content-Type", "").split(";", 1)[0] == "application/json",
+                        "JSON request required")
+                size = int(self.headers.get("Content-Length", "0"))
+                require(0 < size <= 32768, "Request exceeds size limit")
+                data = strict_json(self.rfile.read(size).decode("utf-8"))
+                require(isinstance(data, dict), "Expected request object")
+                result = application.dispatch(
+                    "POST", path[5:], data,
+                    access_token=self._access_token(),
+                    csrf_token=self.headers.get("X-Duomit-CSRF"),
+                    client_context=self._client_context(),
+                )
+                token = result.pop("access_token", None)
+                self._json(200, result, set_token=token,
+                           set_csrf=result.get("csrf_token") if token else None,
+                           clear_cookie=(path in ("/api/logout", "/api/account/password")
+                                         or result.get("current_session_revoked", False)))
+            except DuomitError as error:
+                self._error(
+                    error,
+                    clear_cookie=(path == "/api/session/renew"
+                                  and error.code == "REAUTHENTICATION_REQUIRED"),
+                )
+            except (UnicodeError, ValueError):
+                self._json(400, {"code": "INVALID_CONTRACT", "message": "Invalid request"})
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    original_close = server.server_close
+
+    def close():
+        try:
+            original_close()
+        finally:
+            try:
+                workflow_store.close()
+            finally:
+                store.close()
+
+    server.server_close = close
+    return server
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="duomiT organization access test adapter")
+    parser.add_argument("--database", default="build/access.sqlite3")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8780)
+    parser.add_argument("--public-origin")
+    parser.add_argument("--secure-cookie", action="store_true")
+    parser.add_argument("--bootstrap-owner", action="store_true")
+    parser.add_argument("--deployment-id", default="local-deployment")
+    parser.add_argument("--organization-id", default="local-organization")
+    parser.add_argument("--organization-name", default="duomiT Organization")
+    parser.add_argument("--login-name")
+    parser.add_argument("--display-name")
+    args = parser.parse_args()
+    database = Path(args.database)
+    database.parent.mkdir(parents=True, exist_ok=True)
+    if args.bootstrap_owner:
+        password = os.environ.get("DUOMIT_BOOTSTRAP_PASSWORD")
+        if not password or not args.login_name or not args.display_name:
+            parser.error("bootstrap requires DUOMIT_BOOTSTRAP_PASSWORD, --login-name and --display-name")
+        store = OrganizationAccessStore(database)
+        try:
+            owner = store.bootstrap_owner(
+                deployment_id=args.deployment_id,
+                organization_id=args.organization_id,
+                organization_name=args.organization_name,
+                login_name=args.login_name,
+                display_name=args.display_name,
+                password=password,
+            )
+            print(json.dumps({"organization_id": owner.organization_id,
+                              "membership_id": owner.membership_id}, ensure_ascii=False))
+        finally:
+            store.close()
+        return
+    server = create_access_server(
+        database, host=args.host, port=args.port,
+        public_origin=args.public_origin, secure_cookie=args.secure_cookie,
+    )
+    print(f"duomiT access module: http://{args.host}:{server.server_port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
