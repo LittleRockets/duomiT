@@ -635,6 +635,18 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 
 让普通用户通过工作台参与真正属于 Workflow 的 Task，消除顶级个人 Task 和界面直接写状态的路径。
 
+### 当前实现进度
+
+2026 年 11 月 26 日完成首个 Workflow 内核切片：普通成员不能启动 Workflow，Task 必须随 Workflow 原子创建，只有被分配人能接受，所有 Task Command 使用修订号拒绝重复或过期操作，并为每个被接受的 Command 追加 Workflow 事件。同日完成第二个增量，把命令接入管理员入口和成员工作台：
+
+- 新增 `DeclineAssignment`（必须附原因）、`SubmitTaskResult`、`VerifyTaskResult`（通过或附说明退回返工）和管理员 `ReassignTask`；`SUBMITTED` 只能经由非提交人的管理员验收才能成为 `COMPLETED`，Workflow 内全部 Task 完成后 Workflow 自动完成。
+- 已接受但负责人 Membership 被暂停或移除的 Task 可由管理员重新分配；负责人仍有效时已接受的 Task 不能被直接夺走，交接流程留待后续增量。
+- 管理员入口新增独立的“Workflow 管理”页面：启动 Workflow、组织级 Workflow 投影、待验收与需要重新分配的计数、通过/退回返工与重新分配操作；成员工作台按状态提供接受、拒绝、提交结果和返工后重新提交。
+- Workflow 事件只对管理员和该 Workflow 的参与者可见；HTTP 写入全部要求有效会话与 CSRF，修订冲突返回 409，无效分配返回 422。
+- 首个切片创建的 SQLite 数据库以追加列方式迁移。
+
+本增量不代表 P3 完成。目标草稿与组织目标 Artifact、多 Task Workflow、候选接收者与验收者角色、`ReportTaskProgress`、`RequestTaskSupport`、`SubmitTaskArtifact`、`RequestTaskHandoff`、取消请求、投影删除后从事件重建、独立的 Workflow 管理角色（当前暂由 Owner 与身份管理员承担）以及旧顶级 Task 路径的阻断仍属于后续工作。
+
 ### 工作包
 
 - 目标草稿、组织目标 Artifact 和 Workflow 创建入口。
