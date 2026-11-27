@@ -994,6 +994,41 @@ class OrganizationAccessStore:
                 })
             return result
 
+    def is_active_membership(self, organization_id: str, membership_id: str) -> bool:
+        """Public identity capability used by other modules without sharing private tables."""
+        reference = self.membership_reference(organization_id, membership_id)
+        return bool(reference and reference["is_active"])
+
+    def membership_reference(self, organization_id: str, membership_id: str) -> dict | None:
+        """Return the minimal public member projection needed by other capabilities."""
+        identifier(organization_id)
+        identifier(membership_id)
+        with self._lock:
+            row = self._db.execute("""SELECT m.membership_id,m.state AS membership_state,
+                p.display_name,p.state AS principal_state,o.state AS organization_state,
+                EXISTS(SELECT 1 FROM access_role_bindings r
+                    WHERE r.membership_id=m.membership_id
+                    AND r.scope_type='organization' AND r.scope_id=m.organization_id
+                    AND r.state='active') AS has_active_role
+                FROM access_memberships m
+                JOIN access_principals p ON p.principal_id=m.principal_id
+                JOIN access_organizations o ON o.organization_id=m.organization_id
+                WHERE m.organization_id=? AND m.membership_id=?""",
+                (organization_id, membership_id)).fetchone()
+        if row is None:
+            return None
+        is_active = (
+            row["membership_state"] == "active"
+            and row["principal_state"] == "active"
+            and row["organization_state"] == "active"
+            and bool(row["has_active_role"])
+        )
+        return {
+            "membership_id": row["membership_id"],
+            "display_name": row["display_name"],
+            "is_active": is_active,
+        }
+
     def set_membership_state(self, access_token: str, membership_id: str, state: str) -> None:
         identifier(membership_id)
         require(state in MEMBERSHIP_STATES, "Invalid membership state")

@@ -38,7 +38,12 @@ class WorkflowLifecycleTests(unittest.TestCase):
             display_name="Member",
             password="Member-password-2026",
         )
-        self.workflow = WorkflowLifecycleStore(self.database, clock=lambda: self.now)
+        self.workflow = WorkflowLifecycleStore(
+            self.database,
+            clock=lambda: self.now,
+            membership_resolver=self.access.is_active_membership,
+            membership_projector=self.access.membership_reference,
+        )
         self.addCleanup(self.workflow.close)
         self.owner = WorkflowActor(
             "organization-one", owner.principal_id, owner.membership_id, True
@@ -73,6 +78,12 @@ class WorkflowLifecycleTests(unittest.TestCase):
         self.assertEqual([event["event_type"] for event in events], [
             "workflow.started", "workflow.task_offered",
         ])
+
+    def test_workflow_module_uses_identity_capability_ports_only(self):
+        source = (Path(__file__).resolve().parents[1] / "src" / "duomit" /
+                  "workflow_lifecycle.py").read_text(encoding="utf-8")
+        self.assertNotIn("access_memberships", source)
+        self.assertNotIn("access_principals", source)
 
     def test_only_assignee_can_accept_and_revision_is_checked(self):
         task = self.start()

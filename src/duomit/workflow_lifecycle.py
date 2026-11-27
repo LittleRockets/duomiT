@@ -1,4 +1,4 @@
-"""Workflow-owned task lifecycle for the first P3 vertical slice.
+"""Workflow-owned task responsibility and verification lifecycle for P3.
 
 Tasks in this module cannot exist outside a Workflow.  Mutations are expressed
 as commands and every accepted command appends evidence that can later rebuild
@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 import sqlite3
 from threading import RLock
+from typing import Callable
 import uuid
 
 from .contracts import identifier
@@ -116,8 +117,12 @@ def _task_from_row(row: sqlite3.Row) -> WorkflowTask:
 class WorkflowLifecycleStore:
     """SQLite reference adapter; authoritative writes remain command-only."""
 
-    def __init__(self, database: str | Path, *, clock=None):
+    def __init__(self, database: str | Path, *, clock=None,
+                 membership_resolver: Callable[[str, str], bool] | None = None,
+                 membership_projector: Callable[[str, str], dict | None] | None = None):
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._membership_resolver = membership_resolver
+        self._membership_projector = membership_projector
         self._lock = RLock()
         self._db = sqlite3.connect(str(database), isolation_level=None, timeout=5,
                                    check_same_thread=False)
@@ -174,6 +179,14 @@ class WorkflowLifecycleStore:
         for column in ("result_summary", "review_note", "decline_reason"):
             if column not in task_columns:
                 self._db.execute(f"ALTER TABLE workflow_tasks ADD COLUMN {column} TEXT")
+        workflow_columns = {
+            row["name"] for row in self._db.execute("PRAGMA table_info(workflow_instances)")
+        }
+        if "source_draft_id" not in workflow_columns:
+            self._db.execute("ALTER TABLE workflow_instances ADD COLUMN source_draft_id TEXT")
+        self._db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS workflow_source_draft
+            ON workflow_instances(organization_id,source_draft_id)
+            WHERE source_draft_id IS NOT NULL""")
 
     def close(self) -> None:
         self._db.close()
@@ -203,10 +216,16 @@ class WorkflowLifecycleStore:
         ))
 
     def _active_membership(self, organization_id: str, membership_id: str) -> bool:
-        row = self._db.execute("""SELECT 1 FROM access_memberships
-            WHERE organization_id=? AND membership_id=? AND state='active'""",
-            (organization_id, membership_id)).fetchone()
-        return row is not None
+        if self._membership_resolver is None:
+            raise DuomitError("DEPENDENCY_UNAVAILABLE",
+                              "Membership capability is unavailable")
+        return self._membership_resolver(organization_id, membership_id)
+
+    def _membership_reference(self, organization_id: str, membership_id: str) -> dict | None:
+        if self._membership_projector is None:
+            raise DuomitError("DEPENDENCY_UNAVAILABLE",
+                              "Membership projection capability is unavailable")
+        return self._membership_projector(organization_id, membership_id)
 
     @staticmethod
     def _require_manager(actor: WorkflowActor) -> None:
@@ -270,7 +289,8 @@ class WorkflowLifecycleStore:
 
     def start_workflow(self, actor: WorkflowActor, *, title: str, objective: str,
                        first_task_title: str, expected_result: str,
-                       assignee_membership_id: str) -> WorkflowTask:
+                       assignee_membership_id: str,
+                       source_draft_id: str | None = None) -> WorkflowTask:
         """Atomically start a Workflow with its first owned Task."""
         self._require_manager(actor)
         title = _text(title, name="workflow title", maximum=160)
@@ -278,16 +298,29 @@ class WorkflowLifecycleStore:
         first_task_title = _text(first_task_title, name="task title", maximum=160)
         expected_result = _text(expected_result, name="expected result", maximum=2000)
         identifier(assignee_membership_id)
+        if source_draft_id is not None:
+            identifier(source_draft_id)
         workflow_id = uuid.uuid4().hex
         task_id = uuid.uuid4().hex
         now = _timestamp(self._clock())
         with self._transaction():
+            if source_draft_id is not None:
+                existing = self._db.execute("""SELECT t.*,w.title AS workflow_title
+                    FROM workflow_instances w JOIN workflow_tasks t
+                    ON t.workflow_id=w.workflow_id
+                    WHERE w.organization_id=? AND w.source_draft_id=?
+                    ORDER BY t.created_at,t.task_id LIMIT 1""",
+                    (actor.organization_id, source_draft_id)).fetchone()
+                if existing is not None:
+                    return _task_from_row(existing)
             if not self._active_membership(actor.organization_id, assignee_membership_id):
                 raise DuomitError("INVALID_ASSIGNMENT", "Assignee is not an active organization member")
-            self._db.execute("""INSERT INTO workflow_instances VALUES
-                (?, ?, ?, ?, 'active', 1, ?, ?, ?)""", (
+            self._db.execute("""INSERT INTO workflow_instances
+                (workflow_id,organization_id,title,objective,state,revision,
+                 created_by_membership_id,created_at,updated_at,source_draft_id)
+                VALUES (?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)""", (
                     workflow_id, actor.organization_id, title, objective,
-                    actor.membership_id, now, now,
+                    actor.membership_id, now, now, source_draft_id,
                 ))
             self._db.execute("""INSERT INTO workflow_tasks
                 (task_id,workflow_id,organization_id,title,expected_result,
@@ -297,7 +330,8 @@ class WorkflowLifecycleStore:
                     expected_result, assignee_membership_id, now, now,
                 ))
             self._event(actor, workflow_id, "workflow.started",
-                        details={"title": title, "objective": objective}, occurred_at=now)
+                        details={"title": title, "objective": objective,
+                                 "source_draft_id": source_draft_id}, occurred_at=now)
             self._event(actor, workflow_id, "workflow.task_offered", task_id=task_id,
                         details={"assignee_membership_id": assignee_membership_id,
                                  "expected_result": expected_result}, occurred_at=now)
@@ -457,20 +491,20 @@ class WorkflowLifecycleStore:
             workflows = self._db.execute("""SELECT * FROM workflow_instances
                 WHERE organization_id=? ORDER BY updated_at DESC,workflow_id""",
                 (actor.organization_id,)).fetchall()
-            tasks = self._db.execute("""SELECT t.*,w.title AS workflow_title,
-                p.display_name AS assignee_display_name,
-                m.state AS assignee_membership_state
+            tasks = self._db.execute("""SELECT t.*,w.title AS workflow_title
                 FROM workflow_tasks t
                 JOIN workflow_instances w ON w.workflow_id=t.workflow_id
-                LEFT JOIN access_memberships m ON m.membership_id=t.assignee_membership_id
-                LEFT JOIN access_principals p ON p.principal_id=m.principal_id
                 WHERE t.organization_id=? ORDER BY t.created_at,t.task_id""",
                 (actor.organization_id,)).fetchall()
         by_workflow: dict[str, list[dict]] = {}
         for row in tasks:
             item = _task_from_row(row).to_public_dict()
-            item["assignee_display_name"] = row["assignee_display_name"]
-            item["assignee_membership_state"] = row["assignee_membership_state"]
+            member = self._membership_reference(actor.organization_id,
+                                                row["assignee_membership_id"])
+            item["assignee_display_name"] = member["display_name"] if member else None
+            item["assignee_membership_state"] = (
+                "active" if member and member["is_active"] else "inactive"
+            )
             item["self_assigned"] = row["assignee_membership_id"] == actor.membership_id
             by_workflow.setdefault(row["workflow_id"], []).append(item)
         result = [{
