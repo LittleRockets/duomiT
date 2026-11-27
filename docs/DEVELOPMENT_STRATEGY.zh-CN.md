@@ -649,13 +649,13 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 
 上述两个增量仍不代表 P3 完成。目标草稿与组织目标 Artifact、多 Task Workflow、候选接收者与验收者角色、`ReportTaskProgress`、`RequestTaskSupport`、`SubmitTaskArtifact`、`RequestTaskHandoff`、取消请求、投影删除后从事件重建、独立的 Workflow 管理角色（当前暂由 Owner 与身份管理员承担）以及旧顶级 Task 路径的阻断仍属于后续工作。
 
-#### 2026-11-26 逻辑对齐后的 P3 后续切片规划
+#### 2026-11-26 逻辑对齐后的 P3 后续切片规划与进度
 
 经产品逻辑复盘，后续 P3 开发明确把 `Identity Administrator` 与业务项目分发解耦，引入轻量组织层级、双模式工作流草案（含员工从 0 搭建 + AI 节点设计辅助）和分层可视化项目管理平台，按以下三个切片增量落地：
 
-1. **切片 A（组织层级与双模式草案提审）**：引入轻量组织单元/汇报作用域与 `Unit / Project Lead` 角色；放开普通 `Member` 发起目标与创建工作流草案的权限；支持草案提交上级审核（批准实例化 / 退回修改 / 拒绝）；将 `Identity Administrator` 收敛回纯成员与身份安全管理。
-2. **切片 B（母子工作流与分层项目管理平台）**：支持 `Parent Workflow → Child Workflow → Task` 向下细化与基于已验收事实的逐级向上汇总；建设按层级裁剪的可视化项目管理平台投影（高层项目组合总览 / 中层项目树与待审验收台 / 一线成员工作台），并验证投影可删除后从事件完整重建。
-3. **切片 C（轻量可视化工作流草案画布与经验反馈）**：在 Web 端提供支持拖拽排序、节点依赖连线、人工/Agent 执行者区分与 AI 节点设计辅助的工作流草案画布（同时支持“AI 草案微调”与“员工从 0 搭建”）；记录人工修改 Diff 与自建通过样本，为 P4 能力域经验闭环提供结构化输入。
+1. **切片 A（已完成，2026-11-27）——组织层级与双模式草案提审**：新增 `workflow_governance.py` 建立轻量组织单元与 `Unit Lead` 角色；放开单元成员创建工作流草案（`manual` / `ai_assisted`）并提交独立业务审核（批准并幂等实例化 / 退回修改 / 拒绝）；`Identity Administrator` 与业务工作流权限完全解耦；`WorkflowLifecycleStore` 与 `WorkflowGovernanceStore` 均只通过公开 Membership 能力端口交互，不读对方或身份私有表。
+2. **切片 B（已完成，2026-11-27）——母子工作流与分层项目管理平台**：在 `workflow_lifecycle.py` 中支持 `parent_workflow_id` 与 `unit_id` 的母子工作流嵌套，以及严格的基于已验收事实的逐级向上汇总（子工作流未通过验收时母工作流不得完成，未验收的 `submitted` 不计入完成进度）；新增可删除后从 `workflow_events` 完整重建的 `workflow_project_projections` 与 `workflow_workbench_projections`；通过 `GET /api/projects`、`POST /api/projects/rebuild` 与前端“项目管理”页面提供高层组合总览（默认折叠明细、支持下钻与事件重建）、中层单元项目树（按 `Unit Lead` 作用域隔离并支持直接验收）与一线成员参与项目视图。
+3. **切片 C（下一步）——轻量可视化工作流草案画布与经验反馈**：在 Web 端提供支持拖拽排序、节点依赖连线、人工/Agent 执行者区分与 AI 节点设计辅助的工作流草案画布（同时支持“AI 草案微调”与“员工从 0 搭建”）；记录人工修改 Diff 与自建通过样本，为 P4 能力域经验闭环提供结构化输入。
 
 ### 工作包
 
