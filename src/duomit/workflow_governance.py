@@ -21,6 +21,7 @@ import uuid
 
 from .contracts import identifier
 from .errors import DuomitError, require
+from .workflow_lifecycle import validate_dag_nodes
 
 
 DRAFT_MODES = ("manual", "ai_assisted")
@@ -88,12 +89,86 @@ class WorkflowDraft:
     created_at: str
     updated_at: str
     parent_workflow_id: str | None = None
+    nodes: tuple[dict, ...] = ()
+    edit_diff: dict | None = None
 
     def to_public_dict(self) -> dict:
-        return self.__dict__.copy()
+        data = self.__dict__.copy()
+        data["nodes"] = [dict(node) for node in self.nodes]
+        return data
+
+
+def _serialize_nodes(nodes: list[dict]) -> str:
+    serializable = [
+        {**node, "depends_on": list(node.get("depends_on", ()))}
+        for node in nodes
+    ]
+    return json.dumps(serializable, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+
+
+def _compute_edit_diff(baseline: list[dict] | None, current: list[dict], *,
+                       mode: str) -> dict:
+    """Summarize human edits against an AI baseline, or mark a from-scratch build."""
+    if not baseline:
+        return {
+            "mode": mode,
+            "is_from_scratch": mode == "manual",
+            "node_count": len(current),
+            "added_nodes": [node["node_id"] for node in current],
+            "removed_nodes": [],
+            "modified_nodes": [],
+            "executor_changes": [],
+        }
+    base_map = {node["node_id"]: node for node in baseline}
+    curr_map = {node["node_id"]: node for node in current}
+    added = [nid for nid in curr_map if nid not in base_map]
+    removed = [nid for nid in base_map if nid not in curr_map]
+    modified = []
+    executor_changes = []
+    for nid, curr in curr_map.items():
+        if nid not in base_map:
+            continue
+        prev = base_map[nid]
+        if (prev.get("title") != curr.get("title")
+                or prev.get("expected_result") != curr.get("expected_result")
+                or list(prev.get("depends_on", ())) != list(curr.get("depends_on", ()))
+                or prev.get("verification_criteria") != curr.get("verification_criteria")):
+            modified.append(nid)
+        if prev.get("executor_type", "human") != curr.get("executor_type", "human"):
+            executor_changes.append({
+                "node_id": nid,
+                "from": prev.get("executor_type", "human"),
+                "to": curr.get("executor_type", "human"),
+            })
+    return {
+        "mode": mode,
+        "is_from_scratch": False,
+        "node_count": len(current),
+        "added_nodes": added,
+        "removed_nodes": removed,
+        "modified_nodes": modified,
+        "executor_changes": executor_changes,
+    }
 
 
 def _draft_from_row(row: sqlite3.Row) -> WorkflowDraft:
+    keys = set(row.keys())
+    raw_nodes = row["nodes_json"] if "nodes_json" in keys and row["nodes_json"] else None
+    if raw_nodes:
+        nodes = tuple(json.loads(raw_nodes))
+    else:
+        nodes = ({
+            "node_id": "step_1",
+            "title": row["first_task_title"],
+            "expected_result": row["expected_result"],
+            "assignee_membership_id": row["first_assignee_membership_id"],
+            "executor_type": "human",
+            "depends_on": [],
+            "verification_criteria": None,
+        },)
+    raw_diff = row["edit_diff_json"] if "edit_diff_json" in keys and row["edit_diff_json"] else None
+    edit_diff = json.loads(raw_diff) if raw_diff else None
     return WorkflowDraft(
         row["draft_id"], row["organization_id"], row["unit_id"],
         row["created_by_membership_id"], row["project_lead_membership_id"],
@@ -101,7 +176,7 @@ def _draft_from_row(row: sqlite3.Row) -> WorkflowDraft:
         row["expected_result"], row["first_assignee_membership_id"], row["mode"],
         row["state"], row["revision"], row["review_note"],
         row["reviewed_by_membership_id"], row["workflow_id"], row["created_at"],
-        row["updated_at"], row["parent_workflow_id"],
+        row["updated_at"], row["parent_workflow_id"], nodes, edit_diff,
     )
 
 
@@ -196,8 +271,10 @@ class WorkflowGovernanceStore:
         draft_columns = {
             row["name"] for row in self._db.execute("PRAGMA table_info(workflow_drafts)")
         }
-        if "parent_workflow_id" not in draft_columns:
-            self._db.execute("ALTER TABLE workflow_drafts ADD COLUMN parent_workflow_id TEXT")
+        for column in ("parent_workflow_id", "nodes_json", "ai_baseline_nodes_json",
+                       "edit_diff_json"):
+            if column not in draft_columns:
+                self._db.execute(f"ALTER TABLE workflow_drafts ADD COLUMN {column} TEXT")
 
     def close(self) -> None:
         self._db.close()
@@ -326,10 +403,36 @@ class WorkflowGovernanceStore:
                                       assignee_membership_id):
             raise DuomitError("INVALID_ASSIGNMENT", "Task assignee must belong to the unit")
 
+    def _normalize_draft_nodes(self, actor: GovernanceActor, unit_id: str, *,
+                               nodes: list[dict] | None,
+                               first_task_title: str, expected_result: str,
+                               first_assignee_membership_id: str) -> list[dict]:
+        if nodes is None:
+            first_task_title = _text(first_task_title, name="task title", maximum=160)
+            expected_result = _text(expected_result, name="expected result", maximum=2000)
+            identifier(first_assignee_membership_id)
+            normalized = [{
+                "node_id": "step_1",
+                "title": first_task_title,
+                "expected_result": expected_result,
+                "assignee_membership_id": first_assignee_membership_id,
+                "executor_type": "human",
+                "depends_on": (),
+                "verification_criteria": None,
+            }]
+        else:
+            normalized = validate_dag_nodes(nodes)
+        for node in normalized:
+            self._validate_draft_assignment(actor, unit_id, node["assignee_membership_id"])
+        return normalized
+
     def create_draft(self, actor: GovernanceActor, *, unit_id: str, title: str,
-                     objective: str, first_task_title: str, expected_result: str,
-                     first_assignee_membership_id: str, mode: str,
-                     parent_workflow_id: str | None = None) -> WorkflowDraft:
+                     objective: str, first_task_title: str = "",
+                     expected_result: str = "",
+                     first_assignee_membership_id: str = "", mode: str,
+                     parent_workflow_id: str | None = None,
+                     nodes: list[dict] | None = None,
+                     ai_baseline_nodes: list[dict] | None = None) -> WorkflowDraft:
         require(isinstance(actor, GovernanceActor), "Invalid governance actor")
         self._load_unit(actor, unit_id)
         if (not actor.is_organization_owner
@@ -338,13 +441,17 @@ class WorkflowGovernanceStore:
             raise DuomitError("FORBIDDEN", "Unit membership is required to create a draft")
         title = _text(title, name="draft title", maximum=160)
         objective = _text(objective, name="draft objective", maximum=2000)
-        first_task_title = _text(first_task_title, name="task title", maximum=160)
-        expected_result = _text(expected_result, name="expected result", maximum=2000)
         require(mode in DRAFT_MODES, "Invalid draft mode")
-        identifier(first_assignee_membership_id)
         if parent_workflow_id is not None:
             identifier(parent_workflow_id)
-        self._validate_draft_assignment(actor, unit_id, first_assignee_membership_id)
+        normalized = self._normalize_draft_nodes(
+            actor, unit_id, nodes=nodes, first_task_title=first_task_title,
+            expected_result=expected_result,
+            first_assignee_membership_id=first_assignee_membership_id,
+        )
+        baseline = validate_dag_nodes(ai_baseline_nodes) if ai_baseline_nodes is not None else None
+        edit_diff = _compute_edit_diff(baseline, normalized, mode=mode)
+        first = normalized[0]
         draft_id = uuid.uuid4().hex
         now = _timestamp(self._clock())
         with self._transaction():
@@ -353,30 +460,34 @@ class WorkflowGovernanceStore:
                  project_lead_membership_id,title,objective,first_task_title,
                  expected_result,first_assignee_membership_id,mode,state,revision,
                  review_note,reviewed_by_membership_id,workflow_id,created_at,updated_at,
-                 parent_workflow_id)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,'editing',1,NULL,NULL,NULL,?,?,?)""", (
+                 parent_workflow_id,nodes_json,ai_baseline_nodes_json,edit_diff_json)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,'editing',1,NULL,NULL,NULL,?,?,?,?,?,?)""", (
                 draft_id, actor.organization_id, unit_id, actor.membership_id,
-                actor.membership_id, title, objective, first_task_title, expected_result,
-                first_assignee_membership_id, mode, now, now, parent_workflow_id,
+                actor.membership_id, title, objective, first["title"],
+                first["expected_result"], first["assignee_membership_id"], mode, now, now,
+                parent_workflow_id, _serialize_nodes(normalized),
+                _serialize_nodes(baseline) if baseline is not None else None,
+                json.dumps(edit_diff, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":")),
             ))
             self._event(actor, "draft", draft_id, "workflow.draft_created",
                         details={"unit_id": unit_id, "mode": mode,
-                                 "parent_workflow_id": parent_workflow_id}, occurred_at=now)
+                                 "parent_workflow_id": parent_workflow_id,
+                                 "node_count": len(normalized), "edit_diff": edit_diff},
+                        occurred_at=now)
             row = self._load_draft(actor, draft_id)
         return _draft_from_row(row)
 
     def update_draft(self, actor: GovernanceActor, *, draft_id: str,
                      expected_revision: int, title: str, objective: str,
-                     first_task_title: str, expected_result: str,
-                     first_assignee_membership_id: str, mode: str,
-                     parent_workflow_id: str | None = None) -> WorkflowDraft:
+                     first_task_title: str = "", expected_result: str = "",
+                     first_assignee_membership_id: str = "", mode: str,
+                     parent_workflow_id: str | None = None,
+                     nodes: list[dict] | None = None) -> WorkflowDraft:
         expected_revision = _revision(expected_revision)
         title = _text(title, name="draft title", maximum=160)
         objective = _text(objective, name="draft objective", maximum=2000)
-        first_task_title = _text(first_task_title, name="task title", maximum=160)
-        expected_result = _text(expected_result, name="expected result", maximum=2000)
         require(mode in DRAFT_MODES, "Invalid draft mode")
-        identifier(first_assignee_membership_id)
         if parent_workflow_id is not None:
             identifier(parent_workflow_id)
         now = _timestamp(self._clock())
@@ -387,21 +498,154 @@ class WorkflowGovernanceStore:
                 raise DuomitError("CONFLICT", "Workflow draft revision has changed")
             if row["state"] not in ("editing", "changes_requested"):
                 raise DuomitError("CONFLICT", "Workflow draft cannot be edited now")
-            self._validate_draft_assignment(actor, row["unit_id"],
-                                            first_assignee_membership_id)
+            normalized = self._normalize_draft_nodes(
+                actor, row["unit_id"], nodes=nodes, first_task_title=first_task_title,
+                expected_result=expected_result,
+                first_assignee_membership_id=first_assignee_membership_id,
+            )
+            baseline = (json.loads(row["ai_baseline_nodes_json"])
+                        if row["ai_baseline_nodes_json"] else None)
+            edit_diff = _compute_edit_diff(baseline, normalized, mode=mode)
+            first = normalized[0]
             revision = row["revision"] + 1
             self._db.execute("""UPDATE workflow_drafts SET title=?,objective=?,
                 first_task_title=?,expected_result=?,first_assignee_membership_id=?,mode=?,
-                parent_workflow_id=?,state='editing',revision=?,review_note=NULL,
-                reviewed_by_membership_id=NULL,updated_at=? WHERE draft_id=?""", (
-                title, objective, first_task_title, expected_result,
-                first_assignee_membership_id, mode, parent_workflow_id, revision, now, draft_id,
+                parent_workflow_id=?,nodes_json=?,edit_diff_json=?,state='editing',
+                revision=?,review_note=NULL,reviewed_by_membership_id=NULL,updated_at=?
+                WHERE draft_id=?""", (
+                title, objective, first["title"], first["expected_result"],
+                first["assignee_membership_id"], mode, parent_workflow_id,
+                _serialize_nodes(normalized),
+                json.dumps(edit_diff, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":")),
+                revision, now, draft_id,
             ))
             self._event(actor, "draft", draft_id, "workflow.draft_revised",
                         details={"revision": revision,
-                                 "parent_workflow_id": parent_workflow_id}, occurred_at=now)
+                                 "parent_workflow_id": parent_workflow_id,
+                                 "node_count": len(normalized), "edit_diff": edit_diff},
+                        occurred_at=now)
             updated = self._load_draft(actor, draft_id)
         return _draft_from_row(updated)
+
+    def advise_draft_nodes(self, actor: GovernanceActor, *, unit_id: str,
+                           title: str, objective: str, mode: str,
+                           nodes: list[dict] | None = None) -> dict:
+        """Advisory-only node design helper; never mutates state or grants authority."""
+        require(isinstance(actor, GovernanceActor), "Invalid governance actor")
+        self._load_unit(actor, unit_id)
+        if (not actor.is_organization_owner
+                and not self._assignment_roles(actor.organization_id, unit_id,
+                                               actor.membership_id)):
+            raise DuomitError("FORBIDDEN", "Unit membership is required for draft advice")
+        title = _text(title, name="draft title", maximum=160)
+        objective = _text(objective, name="draft objective", maximum=2000)
+        require(mode in DRAFT_MODES, "Invalid draft mode")
+        if not nodes:
+            proposed = [
+                {
+                    "node_id": "step_1",
+                    "title": f"{title} · 需求与材料确认",
+                    "expected_result": "确认业务约束、输入材料与验收口径",
+                    "assignee_membership_id": actor.membership_id,
+                    "executor_type": "human",
+                    "depends_on": [],
+                    "verification_criteria": "明确输入材料清单与目标边界",
+                },
+                {
+                    "node_id": "step_2",
+                    "title": f"{title} · 方案构建与执行",
+                    "expected_result": f"围绕目标「{objective[:48]}」形成可验证交付物",
+                    "assignee_membership_id": actor.membership_id,
+                    "executor_type": "agent" if mode == "ai_assisted" else "human",
+                    "depends_on": ["step_1"],
+                    "verification_criteria": "交付物完整且附带自检证据",
+                },
+                {
+                    "node_id": "step_3",
+                    "title": f"{title} · 人工复核与汇总交付",
+                    "expected_result": "完成最终复核并向上级汇总交付结论",
+                    "assignee_membership_id": actor.membership_id,
+                    "executor_type": "human",
+                    "depends_on": ["step_2"],
+                    "verification_criteria": "独立验收人确认通过",
+                },
+            ]
+            return {
+                "advisory_only": True,
+                "suggested_nodes": proposed,
+                "suggestions": [{
+                    "severity": "info",
+                    "node_id": None,
+                    "message": "已生成 3 阶段建议骨架，你可以自由增删节点、修改执行者或调整依赖后再提交审核。",
+                }],
+            }
+        normalized = validate_dag_nodes(nodes)
+        suggestions: list[dict] = []
+        dependents = {node["node_id"]: 0 for node in normalized}
+        for node in normalized:
+            for dep in node["depends_on"]:
+                dependents[dep] += 1
+        high_risk_terms = ("生产", "发布", "支付", "合同", "权限", "删除", "production", "deploy")
+        for node in normalized:
+            nid = node["node_id"]
+            if not node["verification_criteria"]:
+                suggestions.append({
+                    "severity": "warning",
+                    "node_id": nid,
+                    "message": f"节点「{node['title']}」缺少明确验收标准（verification_criteria），建议补充可核对的通过条件。",
+                })
+            if node["executor_type"] in ("agent", "tool") and dependents[nid] == 0:
+                suggestions.append({
+                    "severity": "warning",
+                    "node_id": nid,
+                    "message": f"节点「{node['title']}」由 {node['executor_type']} 执行且处于末端，建议增加人工复核或确认独立验收人。",
+                })
+            combined = f"{node['title']} {node['expected_result']}".lower()
+            if any(term in combined for term in high_risk_terms):
+                suggestions.append({
+                    "severity": "risk",
+                    "node_id": nid,
+                    "message": f"节点「{node['title']}」涉及高风险关键词，建议明确回滚方案与授权边界。",
+                })
+        if not suggestions:
+            suggestions.append({
+                "severity": "info",
+                "node_id": None,
+                "message": "节点依赖无环、验收条件与人机分工完整，可以提交上级审核。",
+            })
+        return {
+            "advisory_only": True,
+            "suggested_nodes": [
+                {**node, "depends_on": list(node["depends_on"])} for node in normalized
+            ],
+            "suggestions": suggestions,
+        }
+
+    def list_experience_signals(self, actor: GovernanceActor) -> list[dict]:
+        """Export structured human-edit diffs and from-scratch builds from instantiated drafts."""
+        require(isinstance(actor, GovernanceActor), "Invalid governance actor")
+        if not actor.is_organization_owner:
+            raise DuomitError("FORBIDDEN", "Organization ownership is required to inspect experience signals")
+        with self._lock:
+            rows = self._db.execute("""SELECT * FROM workflow_drafts
+                WHERE organization_id=? AND state='instantiated'
+                ORDER BY updated_at DESC,draft_id""",
+                (actor.organization_id,)).fetchall()
+        signals = []
+        for row in rows:
+            draft = _draft_from_row(row)
+            signals.append({
+                "draft_id": draft.draft_id,
+                "workflow_id": draft.workflow_id,
+                "unit_id": draft.unit_id,
+                "mode": draft.mode,
+                "node_count": len(draft.nodes),
+                "edit_diff": draft.edit_diff,
+                "review_note": draft.review_note,
+                "updated_at": draft.updated_at,
+            })
+        return signals
 
     def submit_draft(self, actor: GovernanceActor, *, draft_id: str,
                      expected_revision: int) -> WorkflowDraft:
@@ -414,8 +658,9 @@ class WorkflowGovernanceStore:
                 raise DuomitError("CONFLICT", "Workflow draft revision has changed")
             if row["state"] != "editing":
                 raise DuomitError("CONFLICT", "Only an editable draft can be submitted")
-            self._validate_draft_assignment(actor, row["unit_id"],
-                                            row["first_assignee_membership_id"])
+            for node in _draft_from_row(row).nodes:
+                self._validate_draft_assignment(actor, row["unit_id"],
+                                                node["assignee_membership_id"])
             revision = row["revision"] + 1
             self._db.execute("""UPDATE workflow_drafts SET state='submitted',revision=?,
                 updated_at=? WHERE draft_id=?""", (revision, now, draft_id))
@@ -454,9 +699,10 @@ class WorkflowGovernanceStore:
                 target = {"approve": "approved", "request_changes": "changes_requested",
                           "reject": "rejected"}[decision]
                 if decision == "approve":
-                    self._validate_draft_assignment(
-                        actor, row["unit_id"], row["first_assignee_membership_id"]
-                    )
+                    for node in _draft_from_row(row).nodes:
+                        self._validate_draft_assignment(
+                            actor, row["unit_id"], node["assignee_membership_id"]
+                        )
                 revision = row["revision"] + 1
                 self._db.execute("""UPDATE workflow_drafts SET state=?,revision=?,
                     review_note=?,reviewed_by_membership_id=?,updated_at=? WHERE draft_id=?""", (

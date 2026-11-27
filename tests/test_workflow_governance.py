@@ -251,6 +251,61 @@ class WorkflowGovernanceTests(unittest.TestCase):
         self.assertIn(self.unit["unit_id"], member_scope["member_unit_ids"])
         self.assertEqual(submitted.parent_workflow_id, parent_task.workflow_id)
 
+    def test_ai_advisor_is_advisory_only_and_multi_node_edit_diff_records_experience_signal(self):
+        starter = self.governance.advise_draft_nodes(
+            self.member, unit_id=self.unit["unit_id"], title="生产发布流程",
+            objective="安全完成核心服务生产发布", mode="ai_assisted",
+        )
+        self.assertTrue(starter["advisory_only"])
+        self.assertEqual(len(starter["suggested_nodes"]), 3)
+        # Advisory call never creates a draft.
+        self.assertEqual(self.governance.dashboard(self.member)["my_drafts"], [])
+
+        # Human tweaks baseline: switches step_2 executor from agent -> human and removes criteria to test advisor warnings.
+        baseline = starter["suggested_nodes"]
+        tweaked = [
+            {**baseline[0], "assignee_membership_id": self.member.membership_id},
+            {**baseline[1], "assignee_membership_id": self.member.membership_id,
+             "executor_type": "human", "verification_criteria": None},
+        ]
+        advice = self.governance.advise_draft_nodes(
+            self.member, unit_id=self.unit["unit_id"], title="生产发布流程",
+            objective="安全完成核心服务生产发布", mode="ai_assisted", nodes=tweaked,
+        )
+        severities = {item["severity"] for item in advice["suggestions"]}
+        self.assertIn("warning", severities)
+        self.assertIn("risk", severities)
+
+        draft = self.governance.create_draft(
+            self.member, unit_id=self.unit["unit_id"], title="生产发布流程",
+            objective="安全完成核心服务生产发布", mode="ai_assisted",
+            nodes=tweaked, ai_baseline_nodes=baseline,
+        )
+        self.assertEqual(len(draft.nodes), 2)
+        self.assertEqual(draft.edit_diff["removed_nodes"], ["step_3"])
+        self.assertEqual(draft.edit_diff["executor_changes"], [
+            {"node_id": "step_2", "from": "agent", "to": "human"}
+        ])
+        submitted = self.governance.submit_draft(
+            self.member, draft_id=draft.draft_id, expected_revision=1
+        )
+        self.governance.review_draft(
+            self.owner, draft_id=draft.draft_id, expected_revision=submitted.revision,
+            decision="approve", note="已核对回滚步骤",
+            instantiate=lambda approved: self.workflow.start_workflow(
+                WorkflowActor(self.owner.organization_id, self.owner.principal_id,
+                              self.owner.membership_id, True),
+                title=approved.title, objective=approved.objective,
+                tasks=list(approved.nodes), source_draft_id=approved.draft_id,
+                unit_id=approved.unit_id,
+            ).workflow_id,
+        )
+        signals = self.governance.list_experience_signals(self.owner)
+        self.assertEqual(len(signals), 1)
+        self.assertEqual(signals[0]["node_count"], 2)
+        self.assertEqual(signals[0]["edit_diff"]["removed_nodes"], ["step_3"])
+        self.assertCode("FORBIDDEN", self.governance.list_experience_signals, actor=self.member)
+
 
 if __name__ == "__main__":
     unittest.main()
