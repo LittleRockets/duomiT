@@ -594,6 +594,93 @@ class AccessHttpTests(unittest.TestCase):
         self.assertEqual((status, body["rebuilt"], body["workflows"]), (200, True, 2))
         self.assertTrue(bob[0]["session"]["membership_id"])
 
+    def test_multi_node_draft_advice_handoff_progress_and_cancel_over_http(self):
+        owner = self.login()
+        members = {}
+        for name in ("lead", "alice", "bob"):
+            status, body = self.post("/api/admin/members", {
+                "login_name": f"{name}@example.com", "display_name": name.title(),
+                "password": f"{name.title()}-password-2026", "account_type": "member",
+            }, owner)
+            self.assertEqual(status, 200)
+            members[name] = body["member"]["membership_id"]
+        status, body = self.post("/api/governance/units", {
+            "name": "研发部", "lead_membership_id": members["lead"],
+            "member_membership_ids": [members["alice"], members["bob"]],
+        }, owner)
+        unit_id = body["unit"]["unit_id"]
+        alice = self.login("alice@example.com", "Alice-password-2026")
+        bob = self.login("bob@example.com", "Bob-password-2026")
+        lead = self.login("lead@example.com", "Lead-password-2026")
+
+        status, advice = self.post("/api/governance/drafts/advise", {
+            "unit_id": unit_id, "title": "接口重构", "objective": "重构认证网关",
+            "mode": "ai_assisted",
+        }, alice)
+        self.assertEqual((status, advice["advisory_only"]), (200, True))
+        baseline = advice["suggested_nodes"]
+        nodes = [
+            {**baseline[0], "assignee_membership_id": members["alice"]},
+            {**baseline[1], "assignee_membership_id": members["bob"], "executor_type": "agent"},
+        ]
+        status, body = self.post("/api/governance/drafts", {
+            "unit_id": unit_id, "title": "接口重构", "objective": "重构认证网关",
+            "mode": "ai_assisted", "nodes": nodes, "ai_baseline_nodes": baseline,
+        }, alice)
+        self.assertEqual((status, len(body["draft"]["nodes"])), (200, 2))
+        draft = body["draft"]
+        self.post("/api/governance/drafts/submit", {
+            "draft_id": draft["draft_id"], "expected_revision": 1,
+        }, alice)
+        status, body = self.post("/api/governance/drafts/review", {
+            "draft_id": draft["draft_id"], "expected_revision": 2,
+            "decision": "approve", "note": "同意执行",
+        }, lead)
+        self.assertEqual((status, body["draft"]["state"]), (200, "instantiated"))
+        wf_id = body["draft"]["workflow_id"]
+
+        # Alice accepts step_1, reports progress, hands off to Bob, Bob accepts & submits.
+        status, _, raw = self.request("GET", "/api/workbench", headers={"Cookie": alice[1]})
+        step1 = json.loads(raw)["tasks"][0]
+        self.post("/api/tasks/accept", {"task_id": step1["task_id"], "expected_revision": 1}, alice)
+        status, body = self.post("/api/tasks/progress", {
+            "task_id": step1["task_id"], "expected_revision": 2,
+            "progress_percent": 50, "note": "已完成接口清单",
+        }, alice)
+        self.assertEqual((status, body["workflow_task"]["progress_percent"]), (200, 50))
+        status, body = self.post("/api/tasks/handoff/request", {
+            "task_id": step1["task_id"], "expected_revision": 3,
+            "target_membership_id": members["bob"], "note": "请接手收尾",
+        }, alice)
+        self.assertEqual(status, 200)
+        status, body = self.post("/api/tasks/handoff/respond", {
+            "task_id": step1["task_id"], "expected_revision": 4, "decision": "accept",
+        }, bob)
+        self.assertEqual((status, body["workflow_task"]["assignee_membership_id"]),
+                         (200, members["bob"]))
+        self.post("/api/tasks/submit", {
+            "task_id": step1["task_id"], "expected_revision": 5, "result_summary": "材料已交齐",
+        }, bob)
+        # Lead verifies step_1 -> step_2 automatically unblocks into Bob's workbench!
+        status, _ = self.post("/api/workflows/tasks/verify", {
+            "task_id": step1["task_id"], "expected_revision": 6, "decision": "approve",
+        }, lead)
+        self.assertEqual(status, 200)
+        status, _, raw = self.request("GET", "/api/workbench", headers={"Cookie": bob[1]})
+        wb_bob = json.loads(raw)["tasks"]
+        self.assertEqual((len(wb_bob), wb_bob[0]["state"], wb_bob[0]["executor_type"]),
+                         (1, "offered", "agent"))
+
+        # Owner can inspect experience signals and cancel remaining workflow cleanly.
+        status, _, raw = self.request(
+            "GET", "/api/governance/experience-signals", headers={"Cookie": owner[1]}
+        )
+        self.assertEqual((status, len(json.loads(raw)["signals"])), (200, 1))
+        status, body = self.post("/api/workflows/cancel", {
+            "workflow_id": wf_id, "reason": "方案调整暂停",
+        }, lead)
+        self.assertEqual((status, body["state"], body["cancelled_tasks"]), (200, "cancelled", 1))
+
 
 if __name__ == "__main__":
     unittest.main()

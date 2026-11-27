@@ -655,7 +655,10 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 
 1. **切片 A（已完成，2026-11-27）——组织层级与双模式草案提审**：新增 `workflow_governance.py` 建立轻量组织单元与 `Unit Lead` 角色；放开单元成员创建工作流草案（`manual` / `ai_assisted`）并提交独立业务审核（批准并幂等实例化 / 退回修改 / 拒绝）；`Identity Administrator` 与业务工作流权限完全解耦；`WorkflowLifecycleStore` 与 `WorkflowGovernanceStore` 均只通过公开 Membership 能力端口交互，不读对方或身份私有表。
 2. **切片 B（已完成，2026-11-27）——母子工作流与分层项目管理平台**：在 `workflow_lifecycle.py` 中支持 `parent_workflow_id` 与 `unit_id` 的母子工作流嵌套，以及严格的基于已验收事实的逐级向上汇总（子工作流未通过验收时母工作流不得完成，未验收的 `submitted` 不计入完成进度）；新增可删除后从 `workflow_events` 完整重建的 `workflow_project_projections` 与 `workflow_workbench_projections`；通过 `GET /api/projects`、`POST /api/projects/rebuild` 与前端“项目管理”页面提供高层组合总览（默认折叠明细、支持下钻与事件重建）、中层单元项目树（按 `Unit Lead` 作用域隔离并支持直接验收）与一线成员参与项目视图。
-3. **切片 C（下一步）——轻量可视化工作流草案画布与经验反馈**：在 Web 端提供支持拖拽排序、节点依赖连线、人工/Agent 执行者区分与 AI 节点设计辅助的工作流草案画布（同时支持“AI 草案微调”与“员工从 0 搭建”）；记录人工修改 Diff 与自建通过样本，为 P4 能力域经验闭环提供结构化输入。
+3. **切片 C（内核与 API 已完成，2026-11-27；画布 UI 延后至功能完备后统一规划）——多节点 DAG 草案、AI 节点辅助、交接/进度/取消命令与经验信号**：
+   - `workflow_lifecycle.py` 新增有向无环图校验 `validate_dag_nodes`、`executor_type`（`human` / `agent` / `tool`）、多 Task 依赖阻塞与上游独立验收后自动解锁（`blocked` → `offered`），以及 `report_task_progress`、`request_task_handoff` / `respond_task_handoff`（接收确认前不释放原责任）和 `cancel_workflow`（级联取消并同步回母工作流），所有新事件均可完整重建投影。
+   - `workflow_governance.py` 支持多节点 DAG 草案、纯建议态的 `advise_draft_nodes`（从 0 搭建骨架建议、验收标准缺失与高风险提示、绝不静默改写）以及记录人工修改 Diff 与从 0 自建样本的 `list_experience_signals`。
+   - HTTP 层接入 `/api/tasks/progress`、`/api/tasks/handoff/request`、`/api/tasks/handoff/respond`、`/api/workflows/cancel`、`/api/governance/drafts/advise` 与 `/api/governance/experience-signals`。
 
 ### 工作包
 
