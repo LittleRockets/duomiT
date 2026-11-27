@@ -659,6 +659,10 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
    - `workflow_lifecycle.py` 新增有向无环图校验 `validate_dag_nodes`、`executor_type`（`human` / `agent` / `tool`）、多 Task 依赖阻塞与上游独立验收后自动解锁（`blocked` → `offered`），以及 `report_task_progress`、`request_task_handoff` / `respond_task_handoff`（接收确认前不释放原责任）和 `cancel_workflow`（级联取消并同步回母工作流），所有新事件均可完整重建投影。
    - `workflow_governance.py` 支持多节点 DAG 草案、纯建议态的 `advise_draft_nodes`（从 0 搭建骨架建议、验收标准缺失与高风险提示、绝不静默改写）以及记录人工修改 Diff 与从 0 自建样本的 `list_experience_signals`。
    - HTTP 层接入 `/api/tasks/progress`、`/api/tasks/handoff/request`、`/api/tasks/handoff/respond`、`/api/workflows/cancel`、`/api/governance/drafts/advise` 与 `/api/governance/experience-signals`。
+4. **P3 退出门禁收尾（已完成，2026-11-27）**：
+   - 新增 `SubmitTaskArtifact`（内容哈希不可变产物 + 严格可见性隔离，非参与/管理成员即使知道 `task_id` 也返回 404）与 `RequestTaskSupport`（不释放原责任，事件可重建）。
+   - `LocalWorkspace.create_task` 默认阻断脱离 Workflow 的顶级个人 Task 创建（返回 `WORKFLOW_REQUIRED`），并通过 [test_workspace.py](file:///Users/wqq/Desktop/Liyx/duomit/tests/test_workspace.py) 自动化测试验证。
+   - 至此 P3 阶段核心领域内核、全套 Task/Workflow Command、母子工作流汇总、事件投影重建与旧顶级 Task 阻断均已通过自动化验收，可进入 **P4 四能力域纵向闭环**（正式 Web 看板与画布 UI 待核心功能完备后统一规划）。
 
 ### 工作包
 
