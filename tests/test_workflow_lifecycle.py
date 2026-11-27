@@ -441,6 +441,115 @@ class WorkflowLifecycleTests(unittest.TestCase):
             before_projects,
         )
 
+    def test_multi_task_dag_blocks_downstream_until_upstream_verified_and_rejects_cycles(self):
+        second = self.second_member()
+        self.assertCode(
+            "INVALID_CONTRACT", self.workflow.start_workflow, actor=self.owner,
+            title="Cycle", objective="Must fail",
+            tasks=[
+                {"node_id": "a", "title": "A", "expected_result": "RA",
+                 "assignee_membership_id": self.member.membership_id, "depends_on": ["b"]},
+                {"node_id": "b", "title": "B", "expected_result": "RB",
+                 "assignee_membership_id": second.membership_id, "depends_on": ["a"]},
+            ],
+        )
+        root_task = self.workflow.start_workflow(
+            self.owner, title="两阶段交付", objective="先调研再由Agent生成报告",
+            tasks=[
+                {"node_id": "step_1", "title": "收集材料", "expected_result": "原始材料包",
+                 "assignee_membership_id": self.member.membership_id,
+                 "executor_type": "human", "depends_on": []},
+                {"node_id": "step_2", "title": "生成交付初稿", "expected_result": "结构化初稿",
+                 "assignee_membership_id": second.membership_id,
+                 "executor_type": "agent", "depends_on": ["step_1"]},
+            ],
+        )
+        self.assertEqual(root_task.state, "offered")
+        self.assertEqual(self.workflow.workbench(self.member)["summary"]["pending_decisions"], 1)
+        # Downstream task is blocked and does not appear in second's workbench yet.
+        self.assertEqual(self.workflow.workbench(second)["tasks"], [])
+
+        self.workflow.accept_assignment(self.member, task_id=root_task.task_id, expected_revision=1)
+        self.workflow.submit_task_result(self.member, task_id=root_task.task_id,
+                                         expected_revision=2, result_summary="材料已齐备")
+        # Still blocked before verification!
+        self.assertEqual(self.workflow.workbench(second)["tasks"], [])
+        self.workflow.verify_task_result(self.owner, task_id=root_task.task_id,
+                                         expected_revision=3, decision="approve")
+        # Now step_2 is unblocked into second's workbench with executor_type='agent'.
+        wb2 = self.workflow.workbench(second)
+        self.assertEqual(len(wb2["tasks"]), 1)
+        self.assertEqual((wb2["tasks"][0]["state"], wb2["tasks"][0]["executor_type"]),
+                         ("offered", "agent"))
+
+    def test_progress_and_handoff_preserve_responsibility_until_accepted_and_rebuild(self):
+        second = self.second_member()
+        task = self.start()
+        self.workflow.accept_assignment(self.member, task_id=task.task_id, expected_revision=1)
+        progressed = self.workflow.report_task_progress(
+            self.member, task_id=task.task_id, expected_revision=2,
+            progress_percent=100, note="草稿已基本完成，准备交接复核",
+        )
+        # Reporting 100% progress still cannot bypass verification.
+        self.assertEqual((progressed.state, progressed.progress_percent), ("accepted", 100))
+
+        requested = self.workflow.request_task_handoff(
+            self.member, task_id=task.task_id, expected_revision=3,
+            target_membership_id=second.membership_id, note="请接手后续整理",
+        )
+        # Original assignee still holds responsibility until target accepts!
+        self.assertEqual(requested.assignee_membership_id, self.member.membership_id)
+        self.assertEqual(requested.handoff_target_membership_id, second.membership_id)
+        self.assertEqual(len(self.workflow.workbench(second)["pending_handoffs"]), 1)
+        self.assertCode("FORBIDDEN", self.workflow.respond_task_handoff, actor=self.owner,
+                        task_id=task.task_id, expected_revision=4, decision="accept")
+
+        declined = self.workflow.respond_task_handoff(
+            second, task_id=task.task_id, expected_revision=4, decision="decline",
+            note="本周排期冲突",
+        )
+        self.assertEqual(declined.assignee_membership_id, self.member.membership_id)
+        self.assertIsNone(declined.handoff_target_membership_id)
+
+        self.workflow.request_task_handoff(
+            self.member, task_id=task.task_id, expected_revision=5,
+            target_membership_id=second.membership_id, note="已协调下周排期",
+        )
+        transferred = self.workflow.respond_task_handoff(
+            second, task_id=task.task_id, expected_revision=6, decision="accept",
+        )
+        self.assertEqual(transferred.assignee_membership_id, second.membership_id)
+        self.assertEqual(self.workflow.workbench(self.member)["tasks"], [])
+        before = self.workflow.workbench(second)
+        self.workflow.rebuild_projections(self.owner)
+        self.assertEqual(self.workflow.workbench(second), before)
+
+    def test_cancel_child_workflow_cancels_tasks_and_unblocks_parent_completion(self):
+        second = self.second_member()
+        parent = self.workflow.start_workflow(
+            self.owner, title="母项目", objective="主目标",
+            first_task_title="主任务", expected_result="主交付",
+            assignee_membership_id=self.member.membership_id,
+        )
+        child = self.workflow.start_workflow(
+            self.owner, title="可选子项目", objective="子目标",
+            first_task_title="子任务", expected_result="子交付",
+            assignee_membership_id=second.membership_id,
+            parent_workflow_id=parent.workflow_id,
+        )
+        self.workflow.accept_assignment(self.member, task_id=parent.task_id, expected_revision=1)
+        self.workflow.submit_task_result(self.member, task_id=parent.task_id,
+                                         expected_revision=2, result_summary="完成")
+        self.workflow.verify_task_result(self.owner, task_id=parent.task_id,
+                                         expected_revision=3, decision="approve")
+        # Parent still active because child is active.
+        self.assertEqual(self.workflow.project_view(self.owner)["projects"][0]["state"], "active")
+        res = self.workflow.cancel_workflow(
+            self.owner, workflow_id=child.workflow_id, reason="需求变更不再需要"
+        )
+        self.assertEqual((res["state"], res["cancelled_tasks"]), ("cancelled", 1))
+        self.assertEqual(self.workflow.project_view(self.owner)["projects"][0]["state"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()

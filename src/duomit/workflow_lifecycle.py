@@ -33,8 +33,10 @@ from .errors import DuomitError, require
 
 
 WORKFLOW_STATES = ("active", "paused", "completed", "cancelled")
-TASK_STATES = ("offered", "accepted", "submitted", "completed", "declined", "cancelled")
+TASK_STATES = ("blocked", "offered", "accepted", "submitted", "completed", "declined", "cancelled")
 VERIFICATION_DECISIONS = ("approve", "rework")
+HANDOFF_DECISIONS = ("accept", "decline")
+EXECUTOR_TYPES = ("human", "agent", "tool")
 _OPEN_TASK_STATES = ("offered", "accepted", "submitted")
 
 
@@ -94,6 +96,13 @@ class WorkflowTask:
     result_summary: str | None = None
     review_note: str | None = None
     decline_reason: str | None = None
+    node_id: str | None = None
+    executor_type: str = "human"
+    depends_on: tuple[str, ...] = ()
+    progress_percent: int = 0
+    progress_note: str | None = None
+    handoff_target_membership_id: str | None = None
+    handoff_note: str | None = None
 
     def to_public_dict(self) -> dict:
         return {
@@ -111,17 +120,93 @@ class WorkflowTask:
             "result_summary": self.result_summary,
             "review_note": self.review_note,
             "decline_reason": self.decline_reason,
+            "node_id": self.node_id,
+            "executor_type": self.executor_type,
+            "depends_on": list(self.depends_on),
+            "progress_percent": self.progress_percent,
+            "progress_note": self.progress_note,
+            "handoff_target_membership_id": self.handoff_target_membership_id,
+            "handoff_note": self.handoff_note,
         }
 
 
 def _task_from_row(row: sqlite3.Row) -> WorkflowTask:
+    keys = set(row.keys())
+    depends_raw = row["depends_on_json"] if "depends_on_json" in keys and row["depends_on_json"] else "[]"
     return WorkflowTask(
         row["workflow_id"], row["task_id"], row["organization_id"],
         row["workflow_title"], row["title"], row["expected_result"],
         row["assignee_membership_id"], row["state"], row["revision"],
         row["created_at"], row["updated_at"], row["result_summary"],
         row["review_note"], row["decline_reason"],
+        row["node_id"] if "node_id" in keys else None,
+        (row["executor_type"] if "executor_type" in keys and row["executor_type"] else "human"),
+        tuple(json.loads(depends_raw)),
+        int(row["progress_percent"]) if "progress_percent" in keys and row["progress_percent"] is not None else 0,
+        row["progress_note"] if "progress_note" in keys else None,
+        row["handoff_target_membership_id"] if "handoff_target_membership_id" in keys else None,
+        row["handoff_note"] if "handoff_note" in keys else None,
     )
+
+
+def validate_dag_nodes(nodes: list[dict]) -> list[dict]:
+    """Validate and topologically sort workflow DAG nodes; reject cycles or unknown deps."""
+    require(isinstance(nodes, list) and 1 <= len(nodes) <= 50,
+            "Workflow must contain between 1 and 50 nodes")
+    normalized: dict[str, dict] = {}
+    order: list[str] = []
+    for raw in nodes:
+        require(isinstance(raw, dict), "Each workflow node must be an object")
+        node_id = identifier(raw.get("node_id"))
+        require(node_id not in normalized, f"Duplicate node_id: {node_id}")
+        title = _text(raw.get("title"), name="task title", maximum=160)
+        expected_result = _text(raw.get("expected_result"), name="expected result", maximum=2000)
+        assignee = identifier(raw.get("assignee_membership_id"))
+        executor_type = raw.get("executor_type", "human")
+        require(executor_type in EXECUTOR_TYPES, "Invalid executor_type")
+        deps_raw = raw.get("depends_on", ())
+        require(isinstance(deps_raw, (list, tuple)), "depends_on must be a list")
+        deps: list[str] = []
+        for dep in deps_raw:
+            dep_id = identifier(dep)
+            require(dep_id != node_id, "Node cannot depend on itself")
+            if dep_id not in deps:
+                deps.append(dep_id)
+        criteria = raw.get("verification_criteria")
+        if criteria is not None and (not isinstance(criteria, str) or not criteria.strip()):
+            criteria = None
+        elif criteria is not None:
+            criteria = _text(criteria, name="verification criteria", maximum=1000)
+        normalized[node_id] = {
+            "node_id": node_id,
+            "title": title,
+            "expected_result": expected_result,
+            "assignee_membership_id": assignee,
+            "executor_type": executor_type,
+            "depends_on": tuple(deps),
+            "verification_criteria": criteria,
+        }
+        order.append(node_id)
+    for node in normalized.values():
+        for dep in node["depends_on"]:
+            require(dep in normalized, f"Unknown dependency node_id: {dep}")
+    # Kahn's topological sort to detect cycles deterministically.
+    in_degree = {nid: len(normalized[nid]["depends_on"]) for nid in order}
+    dependents: dict[str, list[str]] = {nid: [] for nid in order}
+    for nid in order:
+        for dep in normalized[nid]["depends_on"]:
+            dependents[dep].append(nid)
+    queue = [nid for nid in order if in_degree[nid] == 0]
+    sorted_ids: list[str] = []
+    while queue:
+        current = queue.pop(0)
+        sorted_ids.append(current)
+        for nxt in dependents[current]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+    require(len(sorted_ids) == len(order), "Workflow nodes contain a dependency cycle")
+    return [normalized[nid] for nid in sorted_ids]
 
 
 class WorkflowLifecycleStore:
@@ -185,10 +270,21 @@ class WorkflowLifecycleStore:
         task_columns = {
             row["name"] for row in self._db.execute("PRAGMA table_info(workflow_tasks)")
         }
-        # Additive migration for databases created by the first kernel slice.
-        for column in ("result_summary", "review_note", "decline_reason"):
+        # Additive migration for databases created by earlier P3 slices.
+        for column, col_type in (
+            ("result_summary", "TEXT"),
+            ("review_note", "TEXT"),
+            ("decline_reason", "TEXT"),
+            ("node_id", "TEXT"),
+            ("executor_type", "TEXT NOT NULL DEFAULT 'human'"),
+            ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("progress_percent", "INTEGER NOT NULL DEFAULT 0"),
+            ("progress_note", "TEXT"),
+            ("handoff_target_membership_id", "TEXT"),
+            ("handoff_note", "TEXT"),
+        ):
             if column not in task_columns:
-                self._db.execute(f"ALTER TABLE workflow_tasks ADD COLUMN {column} TEXT")
+                self._db.execute(f"ALTER TABLE workflow_tasks ADD COLUMN {column} {col_type}")
         workflow_columns = {
             row["name"] for row in self._db.execute("PRAGMA table_info(workflow_instances)")
         }
@@ -252,6 +348,22 @@ class WorkflowLifecycleStore:
                     organization_id,assignee_membership_id,state,updated_at
                 );
         """)
+        wb_columns = {
+            row["name"] for row in self._db.execute("PRAGMA table_info(workflow_workbench_projections)")
+        }
+        for column, col_type in (
+            ("node_id", "TEXT"),
+            ("executor_type", "TEXT NOT NULL DEFAULT 'human'"),
+            ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("progress_percent", "INTEGER NOT NULL DEFAULT 0"),
+            ("progress_note", "TEXT"),
+            ("handoff_target_membership_id", "TEXT"),
+            ("handoff_note", "TEXT"),
+        ):
+            if column not in wb_columns:
+                self._db.execute(
+                    f"ALTER TABLE workflow_workbench_projections ADD COLUMN {column} {col_type}"
+                )
 
     def close(self) -> None:
         self._db.close()
@@ -351,7 +463,32 @@ class WorkflowLifecycleStore:
             values["workflow_title"], values["title"], values["expected_result"],
             values["assignee_membership_id"], state, revision, values["created_at"], now,
             values["result_summary"], values["review_note"], values["decline_reason"],
+            values.get("node_id"), values.get("executor_type") or "human",
+            tuple(json.loads(values.get("depends_on_json") or "[]")),
+            int(values.get("progress_percent") or 0), values.get("progress_note"),
+            values.get("handoff_target_membership_id"), values.get("handoff_note"),
         )
+
+    def _unblock_downstream_tasks(self, actor: WorkflowActor, workflow_id: str,
+                                  now: str) -> None:
+        """Promote blocked tasks to offered once all their upstream tasks are completed."""
+        rows = self._db.execute("""SELECT task_id,state,revision,depends_on_json
+            FROM workflow_tasks WHERE organization_id=? AND workflow_id=?""",
+            (actor.organization_id, workflow_id)).fetchall()
+        completed_ids = {r["task_id"] for r in rows if r["state"] == "completed"}
+        for row in rows:
+            if row["state"] != "blocked":
+                continue
+            deps = json.loads(row["depends_on_json"] or "[]")
+            if deps and all(dep in completed_ids for dep in deps):
+                new_rev = row["revision"] + 1
+                self._db.execute("""UPDATE workflow_tasks SET state='offered',revision=?,
+                    updated_at=? WHERE task_id=? AND revision=?""",
+                    (new_rev, now, row["task_id"], row["revision"]))
+                self._event(actor, workflow_id, "workflow.task_unblocked",
+                            task_id=row["task_id"],
+                            details={"revision": new_rev, "state": "offered"},
+                            occurred_at=now)
 
     def _try_complete_workflow(self, actor: WorkflowActor, workflow_id: str,
                                now: str) -> None:
@@ -412,10 +549,14 @@ class WorkflowLifecycleStore:
                 if workflow_id in workflows:
                     workflows[workflow_id]["state"] = "completed"
                     workflows[workflow_id]["updated_at"] = occurred_at
+            elif event_type == "workflow.cancelled":
+                if workflow_id in workflows:
+                    workflows[workflow_id]["state"] = "cancelled"
+                    workflows[workflow_id]["updated_at"] = occurred_at
             elif event_type in ("workflow.child_started", "workflow.child_completed"):
                 if workflow_id in workflows:
                     workflows[workflow_id]["updated_at"] = occurred_at
-            elif event_type == "workflow.task_offered" and task_id:
+            elif event_type in ("workflow.task_offered", "workflow.task_blocked") and task_id:
                 wf = workflows.get(workflow_id)
                 tasks[task_id] = {
                     "task_id": task_id,
@@ -425,11 +566,19 @@ class WorkflowLifecycleStore:
                     "title": details.get("title", ""),
                     "expected_result": details.get("expected_result", ""),
                     "assignee_membership_id": details.get("assignee_membership_id", ""),
-                    "state": "offered",
+                    "state": "blocked" if event_type == "workflow.task_blocked" else "offered",
                     "revision": 1,
                     "result_summary": None,
                     "review_note": None,
                     "decline_reason": None,
+                    "node_id": details.get("node_id"),
+                    "executor_type": details.get("executor_type", "human"),
+                    "depends_on_json": json.dumps(details.get("depends_on", []),
+                                                  separators=(",", ":")),
+                    "progress_percent": 0,
+                    "progress_note": None,
+                    "handoff_target_membership_id": None,
+                    "handoff_note": None,
                     "created_at": occurred_at,
                     "updated_at": occurred_at,
                 }
@@ -441,20 +590,43 @@ class WorkflowLifecycleStore:
                 item["updated_at"] = occurred_at
                 if workflow_id in workflows:
                     workflows[workflow_id]["updated_at"] = occurred_at
-                if event_type == "workflow.task_accepted":
+                if event_type == "workflow.task_unblocked":
+                    item["state"] = "offered"
+                elif event_type == "workflow.task_accepted":
                     item["state"] = "accepted"
                 elif event_type == "workflow.task_declined":
                     item["state"] = "declined"
                     item["decline_reason"] = details.get("reason")
+                elif event_type == "workflow.task_progress_reported":
+                    item["progress_percent"] = int(details.get("progress_percent", 0))
+                    item["progress_note"] = details.get("note")
+                elif event_type == "workflow.task_handoff_requested":
+                    item["handoff_target_membership_id"] = details.get("target_membership_id")
+                    item["handoff_note"] = details.get("note")
+                elif event_type == "workflow.task_handoff_accepted":
+                    item["assignee_membership_id"] = details.get(
+                        "assignee_membership_id", item["assignee_membership_id"]
+                    )
+                    item["handoff_target_membership_id"] = None
+                    item["handoff_note"] = None
+                elif event_type == "workflow.task_handoff_declined":
+                    item["handoff_target_membership_id"] = None
+                    item["handoff_note"] = None
                 elif event_type == "workflow.task_result_submitted":
                     item["state"] = "submitted"
                     item["result_summary"] = details.get("result_summary")
+                    item["handoff_target_membership_id"] = None
+                    item["handoff_note"] = None
                 elif event_type == "workflow.task_rework_requested":
                     item["state"] = "accepted"
                     item["review_note"] = details.get("note")
                 elif event_type == "workflow.task_result_verified":
                     item["state"] = "completed"
                     item["review_note"] = details.get("note")
+                elif event_type == "workflow.task_cancelled":
+                    item["state"] = "cancelled"
+                    item["handoff_target_membership_id"] = None
+                    item["handoff_note"] = None
                 elif event_type == "workflow.task_reassigned":
                     item["state"] = "offered"
                     item["assignee_membership_id"] = details.get(
@@ -463,6 +635,8 @@ class WorkflowLifecycleStore:
                     item["decline_reason"] = None
                     item["result_summary"] = None
                     item["review_note"] = None
+                    item["handoff_target_membership_id"] = None
+                    item["handoff_note"] = None
 
         children_by_parent: dict[str, list[str]] = {}
         for wf_id, wf in workflows.items():
@@ -526,13 +700,21 @@ class WorkflowLifecycleStore:
         for item in tasks.values():
             if item["state"] in _OPEN_TASK_STATES:
                 workbench_count += 1
-                self._db.execute("""INSERT INTO workflow_workbench_projections VALUES
-                    (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                self._db.execute("""INSERT INTO workflow_workbench_projections
+                    (task_id,workflow_id,organization_id,workflow_title,title,
+                     expected_result,assignee_membership_id,state,revision,
+                     result_summary,review_note,decline_reason,created_at,updated_at,
+                     node_id,executor_type,depends_on_json,progress_percent,progress_note,
+                     handoff_target_membership_id,handoff_note)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                     item["task_id"], item["workflow_id"], organization_id,
                     item["workflow_title"], item["title"], item["expected_result"],
                     item["assignee_membership_id"], item["state"], item["revision"],
                     item["result_summary"], item["review_note"], item["decline_reason"],
                     item["created_at"], item["updated_at"],
+                    item["node_id"], item["executor_type"], item["depends_on_json"],
+                    item["progress_percent"], item["progress_note"],
+                    item["handoff_target_membership_id"], item["handoff_note"],
                 ))
         return {
             "workflows": len(workflows),
@@ -547,26 +729,38 @@ class WorkflowLifecycleStore:
             return self._rebuild_projections_locked(actor.organization_id)
 
     def start_workflow(self, actor: WorkflowActor, *, title: str, objective: str,
-                       first_task_title: str, expected_result: str,
-                       assignee_membership_id: str,
+                       first_task_title: str = "", expected_result: str = "",
+                       assignee_membership_id: str = "",
                        source_draft_id: str | None = None,
                        parent_workflow_id: str | None = None,
-                       unit_id: str | None = None) -> WorkflowTask:
-        """Atomically start a Workflow with its first owned Task."""
+                       unit_id: str | None = None,
+                       tasks: list[dict] | None = None) -> WorkflowTask:
+        """Atomically start a Workflow with one or more DAG-validated owned Tasks."""
         if unit_id is not None:
             identifier(unit_id)
         self._require_manager(actor, unit_id)
         title = _text(title, name="workflow title", maximum=160)
         objective = _text(objective, name="workflow objective", maximum=2000)
-        first_task_title = _text(first_task_title, name="task title", maximum=160)
-        expected_result = _text(expected_result, name="expected result", maximum=2000)
-        identifier(assignee_membership_id)
+        if tasks is None:
+            first_task_title = _text(first_task_title, name="task title", maximum=160)
+            expected_result = _text(expected_result, name="expected result", maximum=2000)
+            identifier(assignee_membership_id)
+            normalized_nodes = [{
+                "node_id": "step_1",
+                "title": first_task_title,
+                "expected_result": expected_result,
+                "assignee_membership_id": assignee_membership_id,
+                "executor_type": "human",
+                "depends_on": (),
+                "verification_criteria": None,
+            }]
+        else:
+            normalized_nodes = validate_dag_nodes(tasks)
         if source_draft_id is not None:
             identifier(source_draft_id)
         if parent_workflow_id is not None:
             identifier(parent_workflow_id)
         workflow_id = uuid.uuid4().hex
-        task_id = uuid.uuid4().hex
         now = _timestamp(self._clock())
         with self._transaction():
             if source_draft_id is not None:
@@ -589,8 +783,11 @@ class WorkflowLifecycleStore:
                     raise DuomitError("CONFLICT", "Parent workflow is not active")
                 if unit_id is None and parent["unit_id"] is not None:
                     unit_id = parent["unit_id"]
-            if not self._active_membership(actor.organization_id, assignee_membership_id):
-                raise DuomitError("INVALID_ASSIGNMENT", "Assignee is not an active organization member")
+            for node in normalized_nodes:
+                if not self._active_membership(actor.organization_id,
+                                               node["assignee_membership_id"]):
+                    raise DuomitError("INVALID_ASSIGNMENT",
+                                      "Assignee is not an active organization member")
             self._db.execute("""INSERT INTO workflow_instances
                 (workflow_id,organization_id,title,objective,state,revision,
                  created_by_membership_id,created_at,updated_at,source_draft_id,
@@ -600,22 +797,47 @@ class WorkflowLifecycleStore:
                     actor.membership_id, now, now, source_draft_id,
                     parent_workflow_id, unit_id,
                 ))
-            self._db.execute("""INSERT INTO workflow_tasks
-                (task_id,workflow_id,organization_id,title,expected_result,
-                 assignee_membership_id,state,revision,created_at,updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'offered', 1, ?, ?)""", (
-                    task_id, workflow_id, actor.organization_id, first_task_title,
-                    expected_result, assignee_membership_id, now, now,
-                ))
             self._event(actor, workflow_id, "workflow.started",
                         details={"title": title, "objective": objective,
                                  "source_draft_id": source_draft_id,
                                  "parent_workflow_id": parent_workflow_id,
                                  "unit_id": unit_id}, occurred_at=now)
-            self._event(actor, workflow_id, "workflow.task_offered", task_id=task_id,
-                        details={"title": first_task_title,
-                                 "assignee_membership_id": assignee_membership_id,
-                                 "expected_result": expected_result}, occurred_at=now)
+            node_to_task_id = {node["node_id"]: uuid.uuid4().hex for node in normalized_nodes}
+            created_tasks: list[WorkflowTask] = []
+            for node in normalized_nodes:
+                task_id = node_to_task_id[node["node_id"]]
+                dep_task_ids = tuple(node_to_task_id[dep] for dep in node["depends_on"])
+                initial_state = "blocked" if dep_task_ids else "offered"
+                depends_json = json.dumps(list(dep_task_ids), separators=(",", ":"))
+                self._db.execute("""INSERT INTO workflow_tasks
+                    (task_id,workflow_id,organization_id,title,expected_result,
+                     assignee_membership_id,state,revision,created_at,updated_at,
+                     node_id,executor_type,depends_on_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)""", (
+                        task_id, workflow_id, actor.organization_id, node["title"],
+                        node["expected_result"], node["assignee_membership_id"],
+                        initial_state, now, now, node["node_id"],
+                        node["executor_type"], depends_json,
+                    ))
+                self._event(
+                    actor, workflow_id,
+                    "workflow.task_blocked" if dep_task_ids else "workflow.task_offered",
+                    task_id=task_id,
+                    details={"title": node["title"],
+                             "node_id": node["node_id"],
+                             "executor_type": node["executor_type"],
+                             "depends_on": list(dep_task_ids),
+                             "assignee_membership_id": node["assignee_membership_id"],
+                             "expected_result": node["expected_result"]},
+                    occurred_at=now,
+                )
+                created_tasks.append(WorkflowTask(
+                    workflow_id, task_id, actor.organization_id, title,
+                    node["title"], node["expected_result"], node["assignee_membership_id"],
+                    initial_state, 1, now, now,
+                    node_id=node["node_id"], executor_type=node["executor_type"],
+                    depends_on=dep_task_ids,
+                ))
             if parent_workflow_id is not None:
                 self._db.execute("""UPDATE workflow_instances SET revision=revision+1,
                     updated_at=? WHERE workflow_id=?""", (now, parent_workflow_id))
@@ -623,9 +845,7 @@ class WorkflowLifecycleStore:
                             details={"child_workflow_id": workflow_id, "title": title,
                                      "unit_id": unit_id}, occurred_at=now)
             self._rebuild_projections_locked(actor.organization_id)
-        return WorkflowTask(workflow_id, task_id, actor.organization_id, title,
-                            first_task_title, expected_result, assignee_membership_id,
-                            "offered", 1, now, now)
+        return created_tasks[0]
 
     def accept_assignment(self, actor: WorkflowActor, *, task_id: str,
                           expected_revision: int) -> WorkflowTask:
@@ -720,9 +940,169 @@ class WorkflowLifecycleStore:
                                     event_type="workflow.task_result_verified", now=now,
                                     changes={"review_note": note},
                                     details={"note": note} if note else None)
+            self._unblock_downstream_tasks(actor, row["workflow_id"], now)
             self._try_complete_workflow(actor, row["workflow_id"], now)
             self._rebuild_projections_locked(actor.organization_id)
             return task
+
+    def report_task_progress(self, actor: WorkflowActor, *, task_id: str,
+                             expected_revision: int, progress_percent: int,
+                             note: str) -> WorkflowTask:
+        """Assignee reports progress without being able to mark the task completed."""
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
+        identifier(task_id)
+        expected_revision = _revision(expected_revision)
+        require(type(progress_percent) is int and 0 <= progress_percent <= 100,
+                "Invalid progress percent")
+        note = _text(note, name="progress note", maximum=2000)
+        now = _timestamp(self._clock())
+        with self._transaction():
+            row = self._load_task(actor, task_id)
+            self._require_assignee(actor, row)
+            self._check_revision(row, expected_revision)
+            if row["state"] != "accepted":
+                raise DuomitError("CONFLICT", "Progress can only be reported on an accepted task")
+            task = self._transition(
+                actor, row, state="accepted",
+                event_type="workflow.task_progress_reported", now=now,
+                changes={"progress_percent": progress_percent, "progress_note": note},
+                details={"progress_percent": progress_percent, "note": note},
+            )
+            self._rebuild_projections_locked(actor.organization_id)
+            return task
+
+    def request_task_handoff(self, actor: WorkflowActor, *, task_id: str,
+                             expected_revision: int, target_membership_id: str,
+                             note: str) -> WorkflowTask:
+        """Request handoff; original assignee retains responsibility until target accepts."""
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
+        identifier(task_id)
+        expected_revision = _revision(expected_revision)
+        identifier(target_membership_id)
+        note = _text(note, name="handoff note", maximum=1000)
+        require(target_membership_id != actor.membership_id,
+                "Cannot hand off a task to yourself")
+        now = _timestamp(self._clock())
+        with self._transaction():
+            row = self._load_task(actor, task_id)
+            self._require_assignee(actor, row)
+            self._check_revision(row, expected_revision)
+            if row["state"] != "accepted":
+                raise DuomitError("CONFLICT", "Only an accepted task can request handoff")
+            if not self._active_membership(actor.organization_id, target_membership_id):
+                raise DuomitError("INVALID_ASSIGNMENT",
+                                  "Handoff target is not an active organization member")
+            task = self._transition(
+                actor, row, state="accepted",
+                event_type="workflow.task_handoff_requested", now=now,
+                changes={"handoff_target_membership_id": target_membership_id,
+                         "handoff_note": note},
+                details={"target_membership_id": target_membership_id, "note": note},
+            )
+            self._rebuild_projections_locked(actor.organization_id)
+            return task
+
+    def respond_task_handoff(self, actor: WorkflowActor, *, task_id: str,
+                             expected_revision: int, decision: str,
+                             note: str | None = None) -> WorkflowTask:
+        """Handoff target accepts (atomically transferring ownership) or declines."""
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
+        identifier(task_id)
+        expected_revision = _revision(expected_revision)
+        require(decision in HANDOFF_DECISIONS, "Invalid handoff decision")
+        if decision == "decline":
+            note = _text(note, name="handoff decline reason", maximum=1000)
+        elif note is None or (isinstance(note, str) and not note.strip()):
+            note = None
+        else:
+            note = _text(note, name="handoff note", maximum=1000)
+        now = _timestamp(self._clock())
+        with self._transaction():
+            row = self._load_task(actor, task_id)
+            if row["handoff_target_membership_id"] != actor.membership_id:
+                raise DuomitError("FORBIDDEN", "No pending handoff for this member")
+            self._check_revision(row, expected_revision)
+            if row["state"] != "accepted":
+                raise DuomitError("CONFLICT", "Task is no longer eligible for handoff")
+            if decision == "accept":
+                if not self._active_membership(actor.organization_id, actor.membership_id):
+                    raise DuomitError("INVALID_ASSIGNMENT", "Handoff target is not active")
+                task = self._transition(
+                    actor, row, state="accepted",
+                    event_type="workflow.task_handoff_accepted", now=now,
+                    changes={"assignee_membership_id": actor.membership_id,
+                             "handoff_target_membership_id": None,
+                             "handoff_note": None},
+                    details={"previous_assignee_membership_id": row["assignee_membership_id"],
+                             "assignee_membership_id": actor.membership_id,
+                             "note": note},
+                )
+            else:
+                task = self._transition(
+                    actor, row, state="accepted",
+                    event_type="workflow.task_handoff_declined", now=now,
+                    changes={"handoff_target_membership_id": None,
+                             "handoff_note": None},
+                    details={"reason": note},
+                )
+            self._rebuild_projections_locked(actor.organization_id)
+            return task
+
+    def cancel_workflow(self, actor: WorkflowActor, *, workflow_id: str,
+                        reason: str) -> dict:
+        """Cancel an active Workflow, its open Tasks, and any active descendant Workflows."""
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
+        identifier(workflow_id)
+        reason = _text(reason, name="cancellation reason", maximum=1000)
+        now = _timestamp(self._clock())
+        with self._transaction():
+            root = self._db.execute("""SELECT * FROM workflow_instances
+                WHERE organization_id=? AND workflow_id=?""",
+                (actor.organization_id, workflow_id)).fetchone()
+            if root is None:
+                raise DuomitError("NOT_FOUND", "Workflow is not available")
+            self._require_manager(actor, root["unit_id"])
+            if root["state"] != "active":
+                raise DuomitError("CONFLICT", "Only an active workflow can be cancelled")
+
+            # Collect subtree to cancel bottom-up.
+            to_cancel: list[str] = []
+            stack = [workflow_id]
+            while stack:
+                current = stack.pop()
+                to_cancel.append(current)
+                children = self._db.execute("""SELECT workflow_id FROM workflow_instances
+                    WHERE organization_id=? AND parent_workflow_id=? AND state='active'""",
+                    (actor.organization_id, current)).fetchall()
+                for child in children:
+                    stack.append(child["workflow_id"])
+
+            cancelled_tasks = 0
+            for wf_id in reversed(to_cancel):
+                open_rows = self._db.execute("""SELECT task_id,revision FROM workflow_tasks
+                    WHERE organization_id=? AND workflow_id=?
+                    AND state NOT IN ('completed','cancelled')""",
+                    (actor.organization_id, wf_id)).fetchall()
+                for t_row in open_rows:
+                    new_rev = t_row["revision"] + 1
+                    self._db.execute("""UPDATE workflow_tasks SET state='cancelled',
+                        revision=?,handoff_target_membership_id=NULL,handoff_note=NULL,
+                        updated_at=? WHERE task_id=?""", (new_rev, now, t_row["task_id"]))
+                    self._event(actor, wf_id, "workflow.task_cancelled",
+                                task_id=t_row["task_id"],
+                                details={"revision": new_rev, "reason": reason},
+                                occurred_at=now)
+                    cancelled_tasks += 1
+                self._db.execute("""UPDATE workflow_instances SET state='cancelled',
+                    revision=revision+1,updated_at=? WHERE workflow_id=?""",
+                    (now, wf_id))
+                self._event(actor, wf_id, "workflow.cancelled",
+                            details={"reason": reason}, occurred_at=now)
+            if root["parent_workflow_id"] is not None:
+                self._try_complete_workflow(actor, root["parent_workflow_id"], now)
+            self._rebuild_projections_locked(actor.organization_id)
+        return {"workflow_id": workflow_id, "state": "cancelled",
+                "cancelled_workflows": len(to_cancel), "cancelled_tasks": cancelled_tasks}
 
     def reassign_task(self, actor: WorkflowActor, *, task_id: str, expected_revision: int,
                       assignee_membership_id: str) -> WorkflowTask:
@@ -766,8 +1146,15 @@ class WorkflowLifecycleStore:
                 AND state IN ('offered','accepted','submitted')
                 ORDER BY updated_at DESC,task_id""",
                 (actor.organization_id, actor.membership_id)).fetchall()
+            handoff_rows = self._db.execute("""SELECT *
+                FROM workflow_workbench_projections
+                WHERE organization_id=? AND handoff_target_membership_id=?
+                AND state='accepted'
+                ORDER BY updated_at DESC,task_id""",
+                (actor.organization_id, actor.membership_id)).fetchall()
         tasks = [_task_from_row(row).to_public_dict() for row in rows]
-        return {
+        handoffs = [_task_from_row(row).to_public_dict() for row in handoff_rows]
+        result = {
             "summary": {
                 "active_tasks": sum(item["state"] == "accepted" for item in tasks),
                 "pending_decisions": sum(item["state"] == "offered" for item in tasks),
@@ -775,6 +1162,9 @@ class WorkflowLifecycleStore:
             },
             "tasks": tasks,
         }
+        if handoffs:
+            result["pending_handoffs"] = handoffs
+        return result
 
     def workflow_overview(self, actor: WorkflowActor) -> dict:
         """Manager projection: Workflows in the actor's managed scope with their Tasks."""
