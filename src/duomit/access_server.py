@@ -40,13 +40,20 @@ class AccessApplication:
         self.workflow_store = workflow_store
         self.governance_store = governance_store
 
-    @staticmethod
-    def _workflow_actor(context) -> WorkflowActor:
+    def _actor_scope(self, context) -> dict:
+        if self.governance_store is None:
+            return {"lead_unit_ids": (), "member_unit_ids": (),
+                    "unit_names": {}, "pending_reviews_by_unit": {}}
+        return self.governance_store.actor_scope(self._governance_actor(context))
+
+    def _workflow_actor(self, context) -> WorkflowActor:
+        scope = self._actor_scope(context)
         return WorkflowActor(
             context.organization_id,
             context.principal_id,
             context.membership_id,
             ROLE_ORGANIZATION_OWNER in context.roles,
+            scope["lead_unit_ids"],
         )
 
     @staticmethod
@@ -58,12 +65,16 @@ class AccessApplication:
             ROLE_ORGANIZATION_OWNER in context.roles,
         )
 
-    @staticmethod
-    def _session_payload(context) -> dict:
+    def _session_payload(self, context) -> dict:
+        scope = self._actor_scope(context)
+        is_owner = ROLE_ORGANIZATION_OWNER in context.roles
         payload = context.to_public_dict()
         payload["can_manage_identity"] = context.is_administrator
-        payload["can_manage_workflows"] = ROLE_ORGANIZATION_OWNER in context.roles
+        payload["can_manage_workflows"] = is_owner
         payload["can_use_governance"] = True
+        payload["view_level"] = (
+            "executive" if is_owner else ("lead" if scope["lead_unit_ids"] else "member")
+        )
         return payload
 
     def _workflow_command_context(self, access_token, csrf_token):
@@ -125,7 +136,8 @@ class AccessApplication:
             require(self.workflow_store is not None, "Workflow service is unavailable")
             context = self.store.validate_csrf(access_token, csrf_token)
             fields(data, {"title", "objective", "first_task_title",
-                          "expected_result", "assignee_membership_id"})
+                          "expected_result", "assignee_membership_id"},
+                   {"parent_workflow_id", "unit_id"})
             task = self.workflow_store.start_workflow(
                 self._workflow_actor(context),
                 title=data["title"],
@@ -133,8 +145,24 @@ class AccessApplication:
                 first_task_title=data["first_task_title"],
                 expected_result=data["expected_result"],
                 assignee_membership_id=data["assignee_membership_id"],
+                parent_workflow_id=data.get("parent_workflow_id") or None,
+                unit_id=data.get("unit_id") or None,
             )
             return {"workflow_task": task.to_public_dict()}
+        if method == "GET" and path == "projects":
+            require(self.workflow_store is not None, "Workflow service is unavailable")
+            context = self.store.authenticate(access_token)
+            scope = self._actor_scope(context)
+            return self.workflow_store.project_view(
+                self._workflow_actor(context),
+                unit_names=scope["unit_names"],
+                pending_reviews_by_unit=scope["pending_reviews_by_unit"],
+            )
+        if method == "POST" and path == "projects/rebuild":
+            context = self._workflow_command_context(access_token, csrf_token)
+            fields(data, set())
+            stats = self.workflow_store.rebuild_projections(self._workflow_actor(context))
+            return {"rebuilt": True, **stats}
         if method == "POST" and path == "tasks/accept":
             context = self._workflow_command_context(access_token, csrf_token)
             fields(data, {"task_id", "expected_revision"})
@@ -214,9 +242,17 @@ class AccessApplication:
                     "Workflow governance service is unavailable")
             context = self.store.validate_csrf(access_token, csrf_token)
             fields(data, {"unit_id", "title", "objective", "first_task_title",
-                          "expected_result", "first_assignee_membership_id", "mode"})
+                          "expected_result", "first_assignee_membership_id", "mode"},
+                   {"parent_workflow_id"})
             draft = self.governance_store.create_draft(
-                self._governance_actor(context), **data
+                self._governance_actor(context),
+                unit_id=data["unit_id"], title=data["title"],
+                objective=data["objective"],
+                first_task_title=data["first_task_title"],
+                expected_result=data["expected_result"],
+                first_assignee_membership_id=data["first_assignee_membership_id"],
+                mode=data["mode"],
+                parent_workflow_id=data.get("parent_workflow_id") or None,
             )
             return {"draft": draft.to_public_dict()}
         if method == "POST" and path == "governance/drafts/update":
@@ -225,9 +261,18 @@ class AccessApplication:
             context = self.store.validate_csrf(access_token, csrf_token)
             fields(data, {"draft_id", "expected_revision", "title", "objective",
                           "first_task_title", "expected_result",
-                          "first_assignee_membership_id", "mode"})
+                          "first_assignee_membership_id", "mode"},
+                   {"parent_workflow_id"})
             draft = self.governance_store.update_draft(
-                self._governance_actor(context), **data
+                self._governance_actor(context),
+                draft_id=data["draft_id"],
+                expected_revision=data["expected_revision"],
+                title=data["title"], objective=data["objective"],
+                first_task_title=data["first_task_title"],
+                expected_result=data["expected_result"],
+                first_assignee_membership_id=data["first_assignee_membership_id"],
+                mode=data["mode"],
+                parent_workflow_id=data.get("parent_workflow_id") or None,
             )
             return {"draft": draft.to_public_dict()}
         if method == "POST" and path == "governance/drafts/submit":
@@ -259,6 +304,8 @@ class AccessApplication:
                     expected_result=approved.expected_result,
                     assignee_membership_id=approved.first_assignee_membership_id,
                     source_draft_id=approved.draft_id,
+                    parent_workflow_id=approved.parent_workflow_id,
+                    unit_id=approved.unit_id,
                 )
                 return task.workflow_id
 

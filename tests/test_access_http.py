@@ -69,6 +69,8 @@ class AccessHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("进入组织，而不是进入一个容器".encode("utf-8"), page)
         self.assertIn('id="workflows-page"'.encode("utf-8"), page)
+        self.assertIn('id="projects-page"'.encode("utf-8"), page)
+        self.assertIn('"projects/rebuild"'.encode("utf-8"), page)
         self.assertIn('"tasks/decline"'.encode("utf-8"), page)
         self.assertIn("frame-ancestors 'none'", dict(headers)["Content-Security-Policy"])
 
@@ -495,6 +497,102 @@ class AccessHttpTests(unittest.TestCase):
             "member_membership_ids": [],
         }, identity_admin)
         self.assertEqual((status, body["code"]), (403, "FORBIDDEN"))
+
+    def test_layered_project_platform_parent_child_rollup_and_rebuild_over_http(self):
+        owner = self.login()
+        members = {}
+        for name in ("lead", "alice", "bob"):
+            status, body = self.post("/api/admin/members", {
+                "login_name": f"{name}@example.com", "display_name": name.title(),
+                "password": f"{name.title()}-password-2026", "account_type": "member",
+            }, owner)
+            self.assertEqual(status, 200)
+            members[name] = body["member"]["membership_id"]
+        status, body = self.post("/api/governance/units", {
+            "name": "客户交付部", "lead_membership_id": members["lead"],
+            "member_membership_ids": [members["alice"]],
+        }, owner)
+        self.assertEqual(status, 200)
+        unit_id = body["unit"]["unit_id"]
+
+        # Owner starts a top-level parent workflow scoped to unit_id.
+        status, body = self.post("/api/workflows/start", {
+            "title": "年度交付主项目", "objective": "完成年度大客户交付",
+            "first_task_title": "方案定稿", "expected_result": "主方案文档",
+            "assignee_membership_id": members["bob"], "unit_id": unit_id,
+        }, owner)
+        self.assertEqual(status, 200)
+        parent = body["workflow_task"]
+
+        # Alice proposes a child workflow draft under parent; Unit Lead approves it.
+        alice = self.login("alice@example.com", "Alice-password-2026")
+        lead = self.login("lead@example.com", "Lead-password-2026")
+        bob = self.login("bob@example.com", "Bob-password-2026")
+        self.assertEqual(lead[0]["session"]["view_level"], "lead")
+        self.assertEqual(alice[0]["session"]["view_level"], "member")
+
+        status, body = self.post("/api/governance/drafts", {
+            "unit_id": unit_id, "title": "现场实施子流程", "objective": "完成现场部署",
+            "first_task_title": "现场部署", "expected_result": "部署验收单",
+            "first_assignee_membership_id": members["alice"], "mode": "manual",
+            "parent_workflow_id": parent["workflow_id"],
+        }, alice)
+        self.assertEqual(status, 200)
+        draft = body["draft"]
+        status, body = self.post("/api/governance/drafts/submit", {
+            "draft_id": draft["draft_id"], "expected_revision": draft["revision"],
+        }, alice)
+        self.assertEqual(status, 200)
+        status, body = self.post("/api/governance/drafts/review", {
+            "draft_id": draft["draft_id"], "expected_revision": body["draft"]["revision"],
+            "decision": "approve", "note": "同意拆分子流程",
+        }, lead)
+        self.assertEqual((status, body["draft"]["state"]), (200, "instantiated"))
+        child_wf_id = body["draft"]["workflow_id"]
+
+        # Alice accepts and submits child task (not yet verified -> 0% verified progress!).
+        status, _, raw = self.request("GET", "/api/workbench", headers={"Cookie": alice[1]})
+        alice_task = json.loads(raw)["tasks"][0]
+        self.post("/api/tasks/accept", {
+            "task_id": alice_task["task_id"], "expected_revision": 1,
+        }, alice)
+        self.post("/api/tasks/submit", {
+            "task_id": alice_task["task_id"], "expected_revision": 2,
+            "result_summary": "现场已部署完成",
+        }, alice)
+
+        # Executive view sees root + child with 0% verified progress and 1 submitted pending.
+        status, _, raw = self.request("GET", "/api/projects", headers={"Cookie": owner[1]})
+        self.assertEqual(status, 200)
+        exec_data = json.loads(raw)
+        self.assertEqual(exec_data["view_level"], "executive")
+        root_proj = exec_data["projects"][0]
+        self.assertEqual(root_proj["verified_progress_pct"], 0)
+        self.assertEqual(root_proj["submitted_tasks"], 1)
+        self.assertEqual(root_proj["children"][0]["workflow_id"], child_wf_id)
+
+        # Lead verifies Alice's child task via unit lead scope!
+        status, body = self.post("/api/workflows/tasks/verify", {
+            "task_id": alice_task["task_id"], "expected_revision": 3, "decision": "approve",
+        }, lead)
+        self.assertEqual((status, body["workflow_task"]["state"]), (200, "completed"))
+
+        # Lead view now shows 50% verified rollup; Alice (member) only sees her own workflow.
+        status, _, raw = self.request("GET", "/api/projects", headers={"Cookie": lead[1]})
+        lead_data = json.loads(raw)
+        self.assertEqual(lead_data["view_level"], "lead")
+        self.assertEqual(lead_data["projects"][0]["verified_progress_pct"], 50)
+        status, _, raw = self.request("GET", "/api/projects", headers={"Cookie": alice[1]})
+        alice_data = json.loads(raw)
+        self.assertEqual(alice_data["view_level"], "member")
+        self.assertEqual([p["workflow_id"] for p in alice_data["projects"]], [child_wf_id])
+
+        # Rebuild endpoint requires owner; member gets 403, owner succeeds.
+        status, _ = self.post("/api/projects/rebuild", {}, alice)
+        self.assertEqual(status, 403)
+        status, body = self.post("/api/projects/rebuild", {}, owner)
+        self.assertEqual((status, body["rebuilt"], body["workflows"]), (200, True, 2))
+        self.assertTrue(bob[0]["session"]["membership_id"])
 
 
 if __name__ == "__main__":
