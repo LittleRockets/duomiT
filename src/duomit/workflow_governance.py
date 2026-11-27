@@ -1,0 +1,571 @@
+"""Organization-scoped Workflow draft and approval governance for P3 slice A.
+
+Identity administration does not imply business authority here. Organization
+owners establish lightweight units, unit leads review drafts in their scope,
+and ordinary unit members can propose work. Approved drafts are instantiated
+through an idempotent Workflow command port; this module never reads identity
+tables or writes Workflow lifecycle tables directly.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+from threading import RLock
+from typing import Callable
+import uuid
+
+from .contracts import identifier
+from .errors import DuomitError, require
+
+
+DRAFT_MODES = ("manual", "ai_assisted")
+DRAFT_STATES = (
+    "editing", "submitted", "changes_requested", "rejected", "approved", "instantiated",
+)
+REVIEW_DECISIONS = ("approve", "request_changes", "reject")
+
+
+def _timestamp(value: datetime) -> str:
+    require(isinstance(value, datetime) and value.tzinfo is not None,
+            "Clock must return a timezone-aware datetime")
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _text(value: object, *, name: str, maximum: int) -> str:
+    require(isinstance(value, str) and 1 <= len(value.strip()) <= maximum,
+            f"Invalid {name}")
+    return value.strip()
+
+
+def _optional_text(value: object, *, name: str, maximum: int) -> str | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return _text(value, name=name, maximum=maximum)
+
+
+def _revision(value: object) -> int:
+    require(type(value) is int and value > 0, "Invalid draft revision")
+    return value
+
+
+@dataclass(frozen=True)
+class GovernanceActor:
+    organization_id: str
+    principal_id: str
+    membership_id: str
+    is_organization_owner: bool = False
+
+    def __post_init__(self):
+        identifier(self.organization_id)
+        identifier(self.principal_id)
+        identifier(self.membership_id)
+        require(type(self.is_organization_owner) is bool, "Invalid owner authority")
+
+
+@dataclass(frozen=True)
+class WorkflowDraft:
+    draft_id: str
+    organization_id: str
+    unit_id: str
+    created_by_membership_id: str
+    project_lead_membership_id: str
+    title: str
+    objective: str
+    first_task_title: str
+    expected_result: str
+    first_assignee_membership_id: str
+    mode: str
+    state: str
+    revision: int
+    review_note: str | None
+    reviewed_by_membership_id: str | None
+    workflow_id: str | None
+    created_at: str
+    updated_at: str
+
+    def to_public_dict(self) -> dict:
+        return self.__dict__.copy()
+
+
+def _draft_from_row(row: sqlite3.Row) -> WorkflowDraft:
+    return WorkflowDraft(
+        row["draft_id"], row["organization_id"], row["unit_id"],
+        row["created_by_membership_id"], row["project_lead_membership_id"],
+        row["title"], row["objective"], row["first_task_title"],
+        row["expected_result"], row["first_assignee_membership_id"], row["mode"],
+        row["state"], row["revision"], row["review_note"],
+        row["reviewed_by_membership_id"], row["workflow_id"], row["created_at"],
+        row["updated_at"],
+    )
+
+
+class WorkflowGovernanceStore:
+    """Reference adapter for organization units and Workflow draft decisions."""
+
+    def __init__(self, database: str | Path, *, clock=None,
+                 membership_resolver: Callable[[str, str], bool] | None = None,
+                 membership_projector: Callable[[str, str], dict | None] | None = None):
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._membership_resolver = membership_resolver
+        self._membership_projector = membership_projector
+        self._lock = RLock()
+        self._db = sqlite3.connect(str(database), isolation_level=None, timeout=5,
+                                   check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA foreign_keys=ON")
+        self._db.executescript("""
+            CREATE TABLE IF NOT EXISTS workflow_units (
+                unit_id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                parent_unit_id TEXT REFERENCES workflow_units(unit_id),
+                state TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                created_by_membership_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(organization_id,name)
+            );
+            CREATE INDEX IF NOT EXISTS workflow_units_organization
+                ON workflow_units(organization_id,state,name);
+            CREATE TABLE IF NOT EXISTS workflow_unit_assignments (
+                assignment_id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                unit_id TEXT NOT NULL REFERENCES workflow_units(unit_id),
+                membership_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                state TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(unit_id,membership_id,role)
+            );
+            CREATE INDEX IF NOT EXISTS workflow_unit_assignment_member
+                ON workflow_unit_assignments(organization_id,membership_id,state);
+            CREATE TABLE IF NOT EXISTS workflow_drafts (
+                draft_id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                unit_id TEXT NOT NULL REFERENCES workflow_units(unit_id),
+                created_by_membership_id TEXT NOT NULL,
+                project_lead_membership_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                first_task_title TEXT NOT NULL,
+                expected_result TEXT NOT NULL,
+                first_assignee_membership_id TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                state TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                review_note TEXT,
+                reviewed_by_membership_id TEXT,
+                workflow_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS workflow_drafts_owner
+                ON workflow_drafts(organization_id,created_by_membership_id,state,updated_at);
+            CREATE INDEX IF NOT EXISTS workflow_drafts_review
+                ON workflow_drafts(organization_id,unit_id,state,updated_at);
+            CREATE TABLE IF NOT EXISTS workflow_project_leads (
+                workflow_id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                unit_id TEXT NOT NULL,
+                membership_id TEXT NOT NULL,
+                source_draft_id TEXT NOT NULL UNIQUE,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workflow_governance_events (
+                event_id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                stream_type TEXT NOT NULL,
+                stream_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                actor_membership_id TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                UNIQUE(stream_type,stream_id,sequence)
+            );
+        """)
+
+    def close(self) -> None:
+        self._db.close()
+
+    @contextmanager
+    def _transaction(self):
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            else:
+                self._db.execute("COMMIT")
+
+    def _active_member(self, organization_id: str, membership_id: str) -> bool:
+        if self._membership_resolver is None:
+            raise DuomitError("DEPENDENCY_UNAVAILABLE", "Membership capability is unavailable")
+        return self._membership_resolver(organization_id, membership_id)
+
+    def _member_reference(self, organization_id: str, membership_id: str) -> dict | None:
+        if self._membership_projector is None:
+            raise DuomitError("DEPENDENCY_UNAVAILABLE",
+                              "Membership projection capability is unavailable")
+        return self._membership_projector(organization_id, membership_id)
+
+    def _event(self, actor: GovernanceActor, stream_type: str, stream_id: str,
+               event_type: str, *, details: dict | None = None, occurred_at: str) -> None:
+        sequence = self._db.execute("""SELECT COALESCE(MAX(sequence),0)+1
+            FROM workflow_governance_events WHERE stream_type=? AND stream_id=?""",
+            (stream_type, stream_id)).fetchone()[0]
+        self._db.execute("INSERT INTO workflow_governance_events VALUES (?,?,?,?,?,?,?,?,?)", (
+            uuid.uuid4().hex, actor.organization_id, stream_type, stream_id, sequence,
+            event_type, actor.membership_id, occurred_at,
+            json.dumps(details or {}, ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":")),
+        ))
+
+    def _load_unit(self, actor: GovernanceActor, unit_id: str) -> sqlite3.Row:
+        identifier(unit_id)
+        row = self._db.execute("""SELECT * FROM workflow_units
+            WHERE organization_id=? AND unit_id=? AND state='active'""",
+            (actor.organization_id, unit_id)).fetchone()
+        if row is None:
+            raise DuomitError("NOT_FOUND", "Organization unit is not available")
+        return row
+
+    def _assignment_roles(self, organization_id: str, unit_id: str,
+                          membership_id: str) -> tuple[str, ...]:
+        rows = self._db.execute("""SELECT role FROM workflow_unit_assignments
+            WHERE organization_id=? AND unit_id=? AND membership_id=? AND state='active'
+            ORDER BY role""", (organization_id, unit_id, membership_id)).fetchall()
+        return tuple(row["role"] for row in rows)
+
+    def _can_review(self, actor: GovernanceActor, unit_id: str) -> bool:
+        return actor.is_organization_owner or "unit_lead" in self._assignment_roles(
+            actor.organization_id, unit_id, actor.membership_id
+        )
+
+    def create_unit(self, actor: GovernanceActor, *, name: str,
+                    lead_membership_id: str,
+                    member_membership_ids: tuple[str, ...] = (),
+                    parent_unit_id: str | None = None) -> dict:
+        require(isinstance(actor, GovernanceActor), "Invalid governance actor")
+        if not actor.is_organization_owner:
+            raise DuomitError("FORBIDDEN", "Organization ownership is required to create a unit")
+        name = _text(name, name="unit name", maximum=128)
+        identifier(lead_membership_id)
+        require(type(member_membership_ids) is tuple,
+                "Unit members must be an immutable tuple")
+        for membership_id in member_membership_ids:
+            identifier(membership_id)
+        require(len(set(member_membership_ids)) == len(member_membership_ids),
+                "Duplicate unit member")
+        if parent_unit_id is not None:
+            identifier(parent_unit_id)
+        assigned = tuple(dict.fromkeys((lead_membership_id, *member_membership_ids)))
+        if not all(self._active_member(actor.organization_id, item) for item in assigned):
+            raise DuomitError("INVALID_ASSIGNMENT", "Unit members must be active")
+        unit_id = uuid.uuid4().hex
+        now = _timestamp(self._clock())
+        with self._transaction():
+            if parent_unit_id is not None:
+                self._load_unit(actor, parent_unit_id)
+            try:
+                self._db.execute("""INSERT INTO workflow_units VALUES
+                    (?,?,?,?, 'active',1,?,?,?)""", (
+                    unit_id, actor.organization_id, name, parent_unit_id,
+                    actor.membership_id, now, now,
+                ))
+            except sqlite3.IntegrityError as exc:
+                raise DuomitError("CONFLICT", "An organization unit with this name exists") from exc
+            for membership_id in assigned:
+                roles = ("unit_lead", "unit_member") if membership_id == lead_membership_id \
+                    else ("unit_member",)
+                for role in roles:
+                    self._db.execute("INSERT INTO workflow_unit_assignments VALUES (?,?,?,?,?,'active',1,?)", (
+                        uuid.uuid4().hex, actor.organization_id, unit_id, membership_id, role, now,
+                    ))
+            self._event(actor, "unit", unit_id, "workflow.unit_created",
+                        details={"name": name, "lead_membership_id": lead_membership_id,
+                                 "member_membership_ids": list(assigned)}, occurred_at=now)
+        return {"unit_id": unit_id, "organization_id": actor.organization_id,
+                "name": name, "parent_unit_id": parent_unit_id, "state": "active",
+                "revision": 1}
+
+    def _require_draft_author(self, actor: GovernanceActor, row: sqlite3.Row) -> None:
+        if row["created_by_membership_id"] != actor.membership_id:
+            raise DuomitError("FORBIDDEN", "Only the draft author can change this draft")
+
+    def _load_draft(self, actor: GovernanceActor, draft_id: str) -> sqlite3.Row:
+        identifier(draft_id)
+        row = self._db.execute("""SELECT * FROM workflow_drafts
+            WHERE organization_id=? AND draft_id=?""",
+            (actor.organization_id, draft_id)).fetchone()
+        if row is None:
+            raise DuomitError("NOT_FOUND", "Workflow draft is not available")
+        return row
+
+    def _validate_draft_assignment(self, actor: GovernanceActor, unit_id: str,
+                                   assignee_membership_id: str) -> None:
+        if not self._active_member(actor.organization_id, assignee_membership_id):
+            raise DuomitError("INVALID_ASSIGNMENT", "Task assignee must be active")
+        if not self._assignment_roles(actor.organization_id, unit_id,
+                                      assignee_membership_id):
+            raise DuomitError("INVALID_ASSIGNMENT", "Task assignee must belong to the unit")
+
+    def create_draft(self, actor: GovernanceActor, *, unit_id: str, title: str,
+                     objective: str, first_task_title: str, expected_result: str,
+                     first_assignee_membership_id: str, mode: str) -> WorkflowDraft:
+        require(isinstance(actor, GovernanceActor), "Invalid governance actor")
+        self._load_unit(actor, unit_id)
+        if (not actor.is_organization_owner
+                and not self._assignment_roles(actor.organization_id, unit_id,
+                                               actor.membership_id)):
+            raise DuomitError("FORBIDDEN", "Unit membership is required to create a draft")
+        title = _text(title, name="draft title", maximum=160)
+        objective = _text(objective, name="draft objective", maximum=2000)
+        first_task_title = _text(first_task_title, name="task title", maximum=160)
+        expected_result = _text(expected_result, name="expected result", maximum=2000)
+        require(mode in DRAFT_MODES, "Invalid draft mode")
+        identifier(first_assignee_membership_id)
+        self._validate_draft_assignment(actor, unit_id, first_assignee_membership_id)
+        draft_id = uuid.uuid4().hex
+        now = _timestamp(self._clock())
+        with self._transaction():
+            self._db.execute("""INSERT INTO workflow_drafts VALUES
+                (?,?,?,?,?,?,?,?,?,?,?,'editing',1,NULL,NULL,NULL,?,?)""", (
+                draft_id, actor.organization_id, unit_id, actor.membership_id,
+                actor.membership_id, title, objective, first_task_title, expected_result,
+                first_assignee_membership_id, mode, now, now,
+            ))
+            self._event(actor, "draft", draft_id, "workflow.draft_created",
+                        details={"unit_id": unit_id, "mode": mode}, occurred_at=now)
+            row = self._load_draft(actor, draft_id)
+        return _draft_from_row(row)
+
+    def update_draft(self, actor: GovernanceActor, *, draft_id: str,
+                     expected_revision: int, title: str, objective: str,
+                     first_task_title: str, expected_result: str,
+                     first_assignee_membership_id: str, mode: str) -> WorkflowDraft:
+        expected_revision = _revision(expected_revision)
+        title = _text(title, name="draft title", maximum=160)
+        objective = _text(objective, name="draft objective", maximum=2000)
+        first_task_title = _text(first_task_title, name="task title", maximum=160)
+        expected_result = _text(expected_result, name="expected result", maximum=2000)
+        require(mode in DRAFT_MODES, "Invalid draft mode")
+        identifier(first_assignee_membership_id)
+        now = _timestamp(self._clock())
+        with self._transaction():
+            row = self._load_draft(actor, draft_id)
+            self._require_draft_author(actor, row)
+            if row["revision"] != expected_revision:
+                raise DuomitError("CONFLICT", "Workflow draft revision has changed")
+            if row["state"] not in ("editing", "changes_requested"):
+                raise DuomitError("CONFLICT", "Workflow draft cannot be edited now")
+            self._validate_draft_assignment(actor, row["unit_id"],
+                                            first_assignee_membership_id)
+            revision = row["revision"] + 1
+            self._db.execute("""UPDATE workflow_drafts SET title=?,objective=?,
+                first_task_title=?,expected_result=?,first_assignee_membership_id=?,mode=?,
+                state='editing',revision=?,review_note=NULL,reviewed_by_membership_id=NULL,
+                updated_at=? WHERE draft_id=?""", (
+                title, objective, first_task_title, expected_result,
+                first_assignee_membership_id, mode, revision, now, draft_id,
+            ))
+            self._event(actor, "draft", draft_id, "workflow.draft_revised",
+                        details={"revision": revision}, occurred_at=now)
+            updated = self._load_draft(actor, draft_id)
+        return _draft_from_row(updated)
+
+    def submit_draft(self, actor: GovernanceActor, *, draft_id: str,
+                     expected_revision: int) -> WorkflowDraft:
+        expected_revision = _revision(expected_revision)
+        now = _timestamp(self._clock())
+        with self._transaction():
+            row = self._load_draft(actor, draft_id)
+            self._require_draft_author(actor, row)
+            if row["revision"] != expected_revision:
+                raise DuomitError("CONFLICT", "Workflow draft revision has changed")
+            if row["state"] != "editing":
+                raise DuomitError("CONFLICT", "Only an editable draft can be submitted")
+            self._validate_draft_assignment(actor, row["unit_id"],
+                                            row["first_assignee_membership_id"])
+            revision = row["revision"] + 1
+            self._db.execute("""UPDATE workflow_drafts SET state='submitted',revision=?,
+                updated_at=? WHERE draft_id=?""", (revision, now, draft_id))
+            self._event(actor, "draft", draft_id, "workflow.draft_submitted",
+                        details={"revision": revision}, occurred_at=now)
+            updated = self._load_draft(actor, draft_id)
+        return _draft_from_row(updated)
+
+    def review_draft(self, actor: GovernanceActor, *, draft_id: str,
+                     expected_revision: int, decision: str, note: str | None,
+                     instantiate: Callable[[WorkflowDraft], str] | None = None) -> WorkflowDraft:
+        require(isinstance(actor, GovernanceActor), "Invalid governance actor")
+        expected_revision = _revision(expected_revision)
+        require(decision in REVIEW_DECISIONS, "Invalid review decision")
+        if decision in ("request_changes", "reject"):
+            note = _text(note, name="review note", maximum=1000)
+        else:
+            note = _optional_text(note, name="review note", maximum=1000)
+            if instantiate is None:
+                raise DuomitError("DEPENDENCY_UNAVAILABLE",
+                                  "Workflow instantiation capability is unavailable")
+        now = _timestamp(self._clock())
+        with self._transaction():
+            row = self._load_draft(actor, draft_id)
+            if not self._can_review(actor, row["unit_id"]):
+                raise DuomitError("FORBIDDEN", "Unit review permission is required")
+            if row["created_by_membership_id"] == actor.membership_id:
+                raise DuomitError("FORBIDDEN", "A draft cannot be reviewed by its author")
+            if row["revision"] != expected_revision:
+                raise DuomitError("CONFLICT", "Workflow draft revision has changed")
+            if row["state"] == "approved" and decision == "approve":
+                approved = _draft_from_row(row)
+            else:
+                if row["state"] != "submitted":
+                    raise DuomitError("CONFLICT", "Only a submitted draft can be reviewed")
+                target = {"approve": "approved", "request_changes": "changes_requested",
+                          "reject": "rejected"}[decision]
+                if decision == "approve":
+                    self._validate_draft_assignment(
+                        actor, row["unit_id"], row["first_assignee_membership_id"]
+                    )
+                revision = row["revision"] + 1
+                self._db.execute("""UPDATE workflow_drafts SET state=?,revision=?,
+                    review_note=?,reviewed_by_membership_id=?,updated_at=? WHERE draft_id=?""", (
+                    target, revision, note, actor.membership_id, now, draft_id,
+                ))
+                self._event(actor, "draft", draft_id, f"workflow.draft_{target}",
+                            details={"revision": revision, "note": note}, occurred_at=now)
+                approved = _draft_from_row(self._load_draft(actor, draft_id))
+        if decision != "approve":
+            return approved
+        workflow_id = instantiate(approved)
+        identifier(workflow_id)
+        completed_at = _timestamp(self._clock())
+        with self._transaction():
+            row = self._load_draft(actor, draft_id)
+            if row["state"] == "instantiated":
+                if row["workflow_id"] != workflow_id:
+                    raise DuomitError("CONFLICT", "Draft is linked to another Workflow")
+                return _draft_from_row(row)
+            if row["state"] != "approved":
+                raise DuomitError("CONFLICT", "Draft is no longer approved")
+            revision = row["revision"] + 1
+            self._db.execute("""UPDATE workflow_drafts SET state='instantiated',workflow_id=?,
+                revision=?,updated_at=? WHERE draft_id=?""",
+                (workflow_id, revision, completed_at, draft_id))
+            self._db.execute("""INSERT OR IGNORE INTO workflow_project_leads VALUES
+                (?,?,?,?,?,'active',?)""", (
+                workflow_id, actor.organization_id, row["unit_id"],
+                row["project_lead_membership_id"], draft_id, completed_at,
+            ))
+            self._event(actor, "draft", draft_id, "workflow.draft_instantiated",
+                        details={"workflow_id": workflow_id, "revision": revision},
+                        occurred_at=completed_at)
+            result = self._load_draft(actor, draft_id)
+        return _draft_from_row(result)
+
+    def dashboard(self, actor: GovernanceActor) -> dict:
+        require(isinstance(actor, GovernanceActor), "Invalid governance actor")
+        with self._lock:
+            unit_rows = self._db.execute("""SELECT * FROM workflow_units
+                WHERE organization_id=? AND state='active' ORDER BY name,unit_id""",
+                (actor.organization_id,)).fetchall()
+            assignment_rows = self._db.execute("""SELECT * FROM workflow_unit_assignments
+                WHERE organization_id=? AND state='active' ORDER BY unit_id,membership_id,role""",
+                (actor.organization_id,)).fetchall()
+            draft_rows = self._db.execute("""SELECT * FROM workflow_drafts
+                WHERE organization_id=? ORDER BY updated_at DESC,draft_id""",
+                (actor.organization_id,)).fetchall()
+        actor_units = {row["unit_id"] for row in assignment_rows
+                       if row["membership_id"] == actor.membership_id}
+        visible_units = unit_rows if actor.is_organization_owner else [
+            row for row in unit_rows if row["unit_id"] in actor_units
+        ]
+        unit_ids = {row["unit_id"] for row in visible_units}
+        members_by_unit: dict[str, dict[str, set[str]]] = {}
+        for row in assignment_rows:
+            if row["unit_id"] not in unit_ids:
+                continue
+            members_by_unit.setdefault(row["unit_id"], {}).setdefault(
+                row["membership_id"], set()
+            ).add(row["role"])
+        units = []
+        for row in visible_units:
+            members = []
+            for membership_id, roles in members_by_unit.get(row["unit_id"], {}).items():
+                reference = self._member_reference(actor.organization_id, membership_id)
+                if reference is None:
+                    continue
+                members.append({"membership_id": membership_id,
+                                "display_name": reference["display_name"],
+                                "is_active": reference["is_active"],
+                                "roles": sorted(roles)})
+            units.append({"unit_id": row["unit_id"], "name": row["name"],
+                          "parent_unit_id": row["parent_unit_id"],
+                          "revision": row["revision"], "members": members})
+        my_drafts = []
+        reviews = []
+        unit_names = {row["unit_id"]: row["name"] for row in unit_rows}
+        for row in draft_rows:
+            draft = _draft_from_row(row).to_public_dict()
+            draft["unit_name"] = unit_names.get(row["unit_id"], "Unknown unit")
+            author = self._member_reference(actor.organization_id,
+                                            row["created_by_membership_id"])
+            draft["author_display_name"] = author["display_name"] if author else None
+            if row["created_by_membership_id"] == actor.membership_id:
+                my_drafts.append(draft)
+            if (row["state"] in ("submitted", "approved")
+                    and row["created_by_membership_id"] != actor.membership_id
+                    and self._can_review(actor, row["unit_id"])):
+                reviews.append(draft)
+        return {
+            "summary": {
+                "my_drafts": len(my_drafts),
+                "awaiting_my_review": sum(item["state"] == "submitted" for item in reviews),
+                "active_units": len(units),
+            },
+            "capabilities": {
+                "can_create_unit": actor.is_organization_owner,
+                "can_create_draft": bool(units) or actor.is_organization_owner,
+            },
+            "units": units,
+            "my_drafts": my_drafts,
+            "reviews": reviews,
+        }
+
+    def list_events(self, actor: GovernanceActor, *, stream_type: str,
+                    stream_id: str) -> list[dict]:
+        require(stream_type in ("unit", "draft"), "Invalid governance stream")
+        identifier(stream_id)
+        with self._lock:
+            if stream_type == "draft":
+                row = self._load_draft(actor, stream_id)
+                allowed = (actor.is_organization_owner
+                           or row["created_by_membership_id"] == actor.membership_id
+                           or self._can_review(actor, row["unit_id"]))
+            else:
+                self._load_unit(actor, stream_id)
+                allowed = actor.is_organization_owner or bool(self._assignment_roles(
+                    actor.organization_id, stream_id, actor.membership_id
+                ))
+            if not allowed:
+                raise DuomitError("NOT_FOUND", "Governance stream is not available")
+            rows = self._db.execute("""SELECT * FROM workflow_governance_events
+                WHERE organization_id=? AND stream_type=? AND stream_id=?
+                ORDER BY sequence""", (actor.organization_id, stream_type, stream_id)).fetchall()
+        return [{"event_id": row["event_id"], "stream_type": row["stream_type"],
+                 "stream_id": row["stream_id"], "sequence": row["sequence"],
+                 "event_type": row["event_type"],
+                 "actor_membership_id": row["actor_membership_id"],
+                 "occurred_at": row["occurred_at"],
+                 "details": json.loads(row["details_json"])} for row in rows]
