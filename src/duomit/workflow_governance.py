@@ -87,6 +87,7 @@ class WorkflowDraft:
     workflow_id: str | None
     created_at: str
     updated_at: str
+    parent_workflow_id: str | None = None
 
     def to_public_dict(self) -> dict:
         return self.__dict__.copy()
@@ -100,7 +101,7 @@ def _draft_from_row(row: sqlite3.Row) -> WorkflowDraft:
         row["expected_result"], row["first_assignee_membership_id"], row["mode"],
         row["state"], row["revision"], row["review_note"],
         row["reviewed_by_membership_id"], row["workflow_id"], row["created_at"],
-        row["updated_at"],
+        row["updated_at"], row["parent_workflow_id"],
     )
 
 
@@ -192,6 +193,11 @@ class WorkflowGovernanceStore:
                 UNIQUE(stream_type,stream_id,sequence)
             );
         """)
+        draft_columns = {
+            row["name"] for row in self._db.execute("PRAGMA table_info(workflow_drafts)")
+        }
+        if "parent_workflow_id" not in draft_columns:
+            self._db.execute("ALTER TABLE workflow_drafts ADD COLUMN parent_workflow_id TEXT")
 
     def close(self) -> None:
         self._db.close()
@@ -322,7 +328,8 @@ class WorkflowGovernanceStore:
 
     def create_draft(self, actor: GovernanceActor, *, unit_id: str, title: str,
                      objective: str, first_task_title: str, expected_result: str,
-                     first_assignee_membership_id: str, mode: str) -> WorkflowDraft:
+                     first_assignee_membership_id: str, mode: str,
+                     parent_workflow_id: str | None = None) -> WorkflowDraft:
         require(isinstance(actor, GovernanceActor), "Invalid governance actor")
         self._load_unit(actor, unit_id)
         if (not actor.is_organization_owner
@@ -335,25 +342,34 @@ class WorkflowGovernanceStore:
         expected_result = _text(expected_result, name="expected result", maximum=2000)
         require(mode in DRAFT_MODES, "Invalid draft mode")
         identifier(first_assignee_membership_id)
+        if parent_workflow_id is not None:
+            identifier(parent_workflow_id)
         self._validate_draft_assignment(actor, unit_id, first_assignee_membership_id)
         draft_id = uuid.uuid4().hex
         now = _timestamp(self._clock())
         with self._transaction():
-            self._db.execute("""INSERT INTO workflow_drafts VALUES
-                (?,?,?,?,?,?,?,?,?,?,?,'editing',1,NULL,NULL,NULL,?,?)""", (
+            self._db.execute("""INSERT INTO workflow_drafts
+                (draft_id,organization_id,unit_id,created_by_membership_id,
+                 project_lead_membership_id,title,objective,first_task_title,
+                 expected_result,first_assignee_membership_id,mode,state,revision,
+                 review_note,reviewed_by_membership_id,workflow_id,created_at,updated_at,
+                 parent_workflow_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,'editing',1,NULL,NULL,NULL,?,?,?)""", (
                 draft_id, actor.organization_id, unit_id, actor.membership_id,
                 actor.membership_id, title, objective, first_task_title, expected_result,
-                first_assignee_membership_id, mode, now, now,
+                first_assignee_membership_id, mode, now, now, parent_workflow_id,
             ))
             self._event(actor, "draft", draft_id, "workflow.draft_created",
-                        details={"unit_id": unit_id, "mode": mode}, occurred_at=now)
+                        details={"unit_id": unit_id, "mode": mode,
+                                 "parent_workflow_id": parent_workflow_id}, occurred_at=now)
             row = self._load_draft(actor, draft_id)
         return _draft_from_row(row)
 
     def update_draft(self, actor: GovernanceActor, *, draft_id: str,
                      expected_revision: int, title: str, objective: str,
                      first_task_title: str, expected_result: str,
-                     first_assignee_membership_id: str, mode: str) -> WorkflowDraft:
+                     first_assignee_membership_id: str, mode: str,
+                     parent_workflow_id: str | None = None) -> WorkflowDraft:
         expected_revision = _revision(expected_revision)
         title = _text(title, name="draft title", maximum=160)
         objective = _text(objective, name="draft objective", maximum=2000)
@@ -361,6 +377,8 @@ class WorkflowGovernanceStore:
         expected_result = _text(expected_result, name="expected result", maximum=2000)
         require(mode in DRAFT_MODES, "Invalid draft mode")
         identifier(first_assignee_membership_id)
+        if parent_workflow_id is not None:
+            identifier(parent_workflow_id)
         now = _timestamp(self._clock())
         with self._transaction():
             row = self._load_draft(actor, draft_id)
@@ -374,13 +392,14 @@ class WorkflowGovernanceStore:
             revision = row["revision"] + 1
             self._db.execute("""UPDATE workflow_drafts SET title=?,objective=?,
                 first_task_title=?,expected_result=?,first_assignee_membership_id=?,mode=?,
-                state='editing',revision=?,review_note=NULL,reviewed_by_membership_id=NULL,
-                updated_at=? WHERE draft_id=?""", (
+                parent_workflow_id=?,state='editing',revision=?,review_note=NULL,
+                reviewed_by_membership_id=NULL,updated_at=? WHERE draft_id=?""", (
                 title, objective, first_task_title, expected_result,
-                first_assignee_membership_id, mode, revision, now, draft_id,
+                first_assignee_membership_id, mode, parent_workflow_id, revision, now, draft_id,
             ))
             self._event(actor, "draft", draft_id, "workflow.draft_revised",
-                        details={"revision": revision}, occurred_at=now)
+                        details={"revision": revision,
+                                 "parent_workflow_id": parent_workflow_id}, occurred_at=now)
             updated = self._load_draft(actor, draft_id)
         return _draft_from_row(updated)
 
@@ -541,6 +560,32 @@ class WorkflowGovernanceStore:
             "units": units,
             "my_drafts": my_drafts,
             "reviews": reviews,
+        }
+
+    def actor_scope(self, actor: GovernanceActor) -> dict:
+        """Public scope port used by project/workflow views without reading governance tables."""
+        require(isinstance(actor, GovernanceActor), "Invalid governance actor")
+        with self._lock:
+            unit_rows = self._db.execute("""SELECT unit_id,name FROM workflow_units
+                WHERE organization_id=? AND state='active' ORDER BY name,unit_id""",
+                (actor.organization_id,)).fetchall()
+            role_rows = self._db.execute("""SELECT unit_id,role FROM workflow_unit_assignments
+                WHERE organization_id=? AND membership_id=? AND state='active'
+                ORDER BY unit_id,role""",
+                (actor.organization_id, actor.membership_id)).fetchall()
+            pending_rows = self._db.execute("""SELECT unit_id,COUNT(*) AS count
+                FROM workflow_drafts
+                WHERE organization_id=? AND state='submitted'
+                AND created_by_membership_id!=?
+                GROUP BY unit_id""",
+                (actor.organization_id, actor.membership_id)).fetchall()
+        lead_units = tuple(sorted({row["unit_id"] for row in role_rows if row["role"] == "unit_lead"}))
+        member_units = tuple(sorted({row["unit_id"] for row in role_rows}))
+        return {
+            "lead_unit_ids": lead_units,
+            "member_unit_ids": member_units,
+            "unit_names": {row["unit_id"]: row["name"] for row in unit_rows},
+            "pending_reviews_by_unit": {row["unit_id"]: row["count"] for row in pending_rows},
         }
 
     def list_events(self, actor: GovernanceActor, *, stream_type: str,

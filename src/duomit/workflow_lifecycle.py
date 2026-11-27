@@ -61,11 +61,21 @@ class WorkflowActor:
     principal_id: str
     membership_id: str
     can_manage_workflows: bool = False
+    managed_unit_ids: tuple[str, ...] = ()
 
     def __post_init__(self):
         identifier(self.organization_id)
         identifier(self.principal_id)
         identifier(self.membership_id)
+        require(type(self.can_manage_workflows) is bool, "Invalid workflow authority")
+        require(type(self.managed_unit_ids) is tuple, "Managed units must be a tuple")
+        for unit_id in self.managed_unit_ids:
+            identifier(unit_id)
+
+    def manages_unit(self, unit_id: str | None) -> bool:
+        return self.can_manage_workflows or (
+            unit_id is not None and unit_id in self.managed_unit_ids
+        )
 
 
 @dataclass(frozen=True)
@@ -184,9 +194,64 @@ class WorkflowLifecycleStore:
         }
         if "source_draft_id" not in workflow_columns:
             self._db.execute("ALTER TABLE workflow_instances ADD COLUMN source_draft_id TEXT")
+        if "parent_workflow_id" not in workflow_columns:
+            self._db.execute(
+                "ALTER TABLE workflow_instances ADD COLUMN parent_workflow_id TEXT "
+                "REFERENCES workflow_instances(workflow_id)"
+            )
+        if "unit_id" not in workflow_columns:
+            self._db.execute("ALTER TABLE workflow_instances ADD COLUMN unit_id TEXT")
         self._db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS workflow_source_draft
             ON workflow_instances(organization_id,source_draft_id)
             WHERE source_draft_id IS NOT NULL""")
+        self._db.execute("""CREATE INDEX IF NOT EXISTS workflow_instances_parent
+            ON workflow_instances(organization_id,parent_workflow_id)""")
+        self._db.execute("""CREATE INDEX IF NOT EXISTS workflow_instances_unit
+            ON workflow_instances(organization_id,unit_id)""")
+        self._db.executescript("""
+            CREATE TABLE IF NOT EXISTS workflow_project_projections (
+                workflow_id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                parent_workflow_id TEXT,
+                unit_id TEXT,
+                title TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                state TEXT NOT NULL,
+                total_tasks INTEGER NOT NULL,
+                completed_tasks INTEGER NOT NULL,
+                submitted_tasks INTEGER NOT NULL,
+                accepted_tasks INTEGER NOT NULL,
+                offered_tasks INTEGER NOT NULL,
+                declined_tasks INTEGER NOT NULL,
+                child_count INTEGER NOT NULL,
+                completed_child_count INTEGER NOT NULL,
+                verified_progress_pct INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS workflow_project_projections_org
+                ON workflow_project_projections(organization_id,parent_workflow_id,updated_at);
+            CREATE TABLE IF NOT EXISTS workflow_workbench_projections (
+                task_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                organization_id TEXT NOT NULL,
+                workflow_title TEXT NOT NULL,
+                title TEXT NOT NULL,
+                expected_result TEXT NOT NULL,
+                assignee_membership_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                result_summary TEXT,
+                review_note TEXT,
+                decline_reason TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS workflow_workbench_projections_assignee
+                ON workflow_workbench_projections(
+                    organization_id,assignee_membership_id,state,updated_at
+                );
+        """)
 
     def close(self) -> None:
         self._db.close()
@@ -228,15 +293,16 @@ class WorkflowLifecycleStore:
         return self._membership_projector(organization_id, membership_id)
 
     @staticmethod
-    def _require_manager(actor: WorkflowActor) -> None:
+    def _require_manager(actor: WorkflowActor, unit_id: str | None = None) -> None:
         require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
-        if not actor.can_manage_workflows:
+        if not actor.manages_unit(unit_id):
             raise DuomitError("FORBIDDEN", "Workflow management permission is required")
 
     def _load_task(self, actor: WorkflowActor, task_id: str) -> sqlite3.Row:
         """Load a task and its Workflow state inside the caller's transaction."""
         row = self._db.execute("""SELECT t.*,w.title AS workflow_title,
-            w.state AS workflow_state
+            w.state AS workflow_state,w.unit_id AS unit_id,
+            w.parent_workflow_id AS parent_workflow_id
             FROM workflow_tasks t JOIN workflow_instances w
             ON w.workflow_id=t.workflow_id
             WHERE t.task_id=? AND t.organization_id=?""",
@@ -287,12 +353,209 @@ class WorkflowLifecycleStore:
             values["result_summary"], values["review_note"], values["decline_reason"],
         )
 
+    def _try_complete_workflow(self, actor: WorkflowActor, workflow_id: str,
+                               now: str) -> None:
+        """Complete a workflow only when all its tasks and child workflows are settled."""
+        row = self._db.execute("""SELECT workflow_id,state,parent_workflow_id
+            FROM workflow_instances WHERE organization_id=? AND workflow_id=?""",
+            (actor.organization_id, workflow_id)).fetchone()
+        if row is None or row["state"] != "active":
+            return
+        open_tasks = self._db.execute("""SELECT COUNT(*) FROM workflow_tasks
+            WHERE workflow_id=? AND state NOT IN ('completed','cancelled')""",
+            (workflow_id,)).fetchone()[0]
+        open_children = self._db.execute("""SELECT COUNT(*) FROM workflow_instances
+            WHERE organization_id=? AND parent_workflow_id=?
+            AND state NOT IN ('completed','cancelled')""",
+            (actor.organization_id, workflow_id)).fetchone()[0]
+        if open_tasks != 0 or open_children != 0:
+            return
+        self._db.execute("""UPDATE workflow_instances SET state='completed',
+            revision=revision+1,updated_at=? WHERE workflow_id=?""",
+            (now, workflow_id))
+        self._event(actor, workflow_id, "workflow.completed",
+                    details={}, occurred_at=now)
+        parent_id = row["parent_workflow_id"]
+        if parent_id is not None:
+            self._db.execute("""UPDATE workflow_instances SET revision=revision+1,
+                updated_at=? WHERE workflow_id=?""", (now, parent_id))
+            self._event(actor, parent_id, "workflow.child_completed",
+                        details={"child_workflow_id": workflow_id}, occurred_at=now)
+            self._try_complete_workflow(actor, parent_id, now)
+
+    def _rebuild_projections_locked(self, organization_id: str) -> dict:
+        """Rebuild workbench and project rollup tables strictly from workflow_events."""
+        events = self._db.execute("""SELECT * FROM workflow_events
+            WHERE organization_id=? ORDER BY workflow_id,sequence""",
+            (organization_id,)).fetchall()
+        workflows: dict[str, dict] = {}
+        tasks: dict[str, dict] = {}
+        for row in events:
+            details = json.loads(row["details_json"])
+            event_type = row["event_type"]
+            workflow_id = row["workflow_id"]
+            task_id = row["task_id"]
+            occurred_at = row["occurred_at"]
+            if event_type == "workflow.started":
+                workflows[workflow_id] = {
+                    "workflow_id": workflow_id,
+                    "organization_id": organization_id,
+                    "parent_workflow_id": details.get("parent_workflow_id"),
+                    "unit_id": details.get("unit_id"),
+                    "title": details.get("title", ""),
+                    "objective": details.get("objective", ""),
+                    "state": "active",
+                    "created_at": occurred_at,
+                    "updated_at": occurred_at,
+                }
+            elif event_type == "workflow.completed":
+                if workflow_id in workflows:
+                    workflows[workflow_id]["state"] = "completed"
+                    workflows[workflow_id]["updated_at"] = occurred_at
+            elif event_type in ("workflow.child_started", "workflow.child_completed"):
+                if workflow_id in workflows:
+                    workflows[workflow_id]["updated_at"] = occurred_at
+            elif event_type == "workflow.task_offered" and task_id:
+                wf = workflows.get(workflow_id)
+                tasks[task_id] = {
+                    "task_id": task_id,
+                    "workflow_id": workflow_id,
+                    "organization_id": organization_id,
+                    "workflow_title": wf["title"] if wf else "",
+                    "title": details.get("title", ""),
+                    "expected_result": details.get("expected_result", ""),
+                    "assignee_membership_id": details.get("assignee_membership_id", ""),
+                    "state": "offered",
+                    "revision": 1,
+                    "result_summary": None,
+                    "review_note": None,
+                    "decline_reason": None,
+                    "created_at": occurred_at,
+                    "updated_at": occurred_at,
+                }
+                if wf:
+                    wf["updated_at"] = occurred_at
+            elif task_id and task_id in tasks:
+                item = tasks[task_id]
+                item["revision"] = details.get("revision", item["revision"] + 1)
+                item["updated_at"] = occurred_at
+                if workflow_id in workflows:
+                    workflows[workflow_id]["updated_at"] = occurred_at
+                if event_type == "workflow.task_accepted":
+                    item["state"] = "accepted"
+                elif event_type == "workflow.task_declined":
+                    item["state"] = "declined"
+                    item["decline_reason"] = details.get("reason")
+                elif event_type == "workflow.task_result_submitted":
+                    item["state"] = "submitted"
+                    item["result_summary"] = details.get("result_summary")
+                elif event_type == "workflow.task_rework_requested":
+                    item["state"] = "accepted"
+                    item["review_note"] = details.get("note")
+                elif event_type == "workflow.task_result_verified":
+                    item["state"] = "completed"
+                    item["review_note"] = details.get("note")
+                elif event_type == "workflow.task_reassigned":
+                    item["state"] = "offered"
+                    item["assignee_membership_id"] = details.get(
+                        "assignee_membership_id", item["assignee_membership_id"]
+                    )
+                    item["decline_reason"] = None
+                    item["result_summary"] = None
+                    item["review_note"] = None
+
+        children_by_parent: dict[str, list[str]] = {}
+        for wf_id, wf in workflows.items():
+            parent_id = wf["parent_workflow_id"]
+            if parent_id and parent_id in workflows:
+                children_by_parent.setdefault(parent_id, []).append(wf_id)
+        tasks_by_workflow: dict[str, list[dict]] = {}
+        for item in tasks.values():
+            tasks_by_workflow.setdefault(item["workflow_id"], []).append(item)
+
+        rollup_cache: dict[str, dict] = {}
+
+        def compute_rollup(wf_id: str) -> dict:
+            if wf_id in rollup_cache:
+                return rollup_cache[wf_id]
+            own = tasks_by_workflow.get(wf_id, [])
+            counts = {
+                "total": len(own),
+                "completed": sum(t["state"] == "completed" for t in own),
+                "submitted": sum(t["state"] == "submitted" for t in own),
+                "accepted": sum(t["state"] == "accepted" for t in own),
+                "offered": sum(t["state"] == "offered" for t in own),
+                "declined": sum(t["state"] == "declined" for t in own),
+            }
+            direct_children = children_by_parent.get(wf_id, [])
+            for child_id in direct_children:
+                sub = compute_rollup(child_id)
+                for key in counts:
+                    counts[key] += sub[key]
+            counts["child_count"] = len(direct_children)
+            counts["completed_child_count"] = sum(
+                workflows[cid]["state"] == "completed" for cid in direct_children
+            )
+            counts["verified_progress_pct"] = (
+                int(round((counts["completed"] * 100) / counts["total"]))
+                if counts["total"] > 0 else 0
+            )
+            rollup_cache[wf_id] = counts
+            return counts
+
+        self._db.execute(
+            "DELETE FROM workflow_project_projections WHERE organization_id=?",
+            (organization_id,),
+        )
+        self._db.execute(
+            "DELETE FROM workflow_workbench_projections WHERE organization_id=?",
+            (organization_id,),
+        )
+        for wf_id, wf in workflows.items():
+            stats = compute_rollup(wf_id)
+            self._db.execute("""INSERT INTO workflow_project_projections VALUES
+                (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                wf_id, organization_id, wf["parent_workflow_id"], wf["unit_id"],
+                wf["title"], wf["objective"], wf["state"],
+                stats["total"], stats["completed"], stats["submitted"],
+                stats["accepted"], stats["offered"], stats["declined"],
+                stats["child_count"], stats["completed_child_count"],
+                stats["verified_progress_pct"], wf["created_at"], wf["updated_at"],
+            ))
+        workbench_count = 0
+        for item in tasks.values():
+            if item["state"] in _OPEN_TASK_STATES:
+                workbench_count += 1
+                self._db.execute("""INSERT INTO workflow_workbench_projections VALUES
+                    (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                    item["task_id"], item["workflow_id"], organization_id,
+                    item["workflow_title"], item["title"], item["expected_result"],
+                    item["assignee_membership_id"], item["state"], item["revision"],
+                    item["result_summary"], item["review_note"], item["decline_reason"],
+                    item["created_at"], item["updated_at"],
+                ))
+        return {
+            "workflows": len(workflows),
+            "workbench_tasks": workbench_count,
+            "events_replayed": len(events),
+        }
+
+    def rebuild_projections(self, actor: WorkflowActor) -> dict:
+        """Delete and rebuild workbench and project projections strictly from events."""
+        self._require_manager(actor)
+        with self._transaction():
+            return self._rebuild_projections_locked(actor.organization_id)
+
     def start_workflow(self, actor: WorkflowActor, *, title: str, objective: str,
                        first_task_title: str, expected_result: str,
                        assignee_membership_id: str,
-                       source_draft_id: str | None = None) -> WorkflowTask:
+                       source_draft_id: str | None = None,
+                       parent_workflow_id: str | None = None,
+                       unit_id: str | None = None) -> WorkflowTask:
         """Atomically start a Workflow with its first owned Task."""
-        self._require_manager(actor)
+        if unit_id is not None:
+            identifier(unit_id)
+        self._require_manager(actor, unit_id)
         title = _text(title, name="workflow title", maximum=160)
         objective = _text(objective, name="workflow objective", maximum=2000)
         first_task_title = _text(first_task_title, name="task title", maximum=160)
@@ -300,6 +563,8 @@ class WorkflowLifecycleStore:
         identifier(assignee_membership_id)
         if source_draft_id is not None:
             identifier(source_draft_id)
+        if parent_workflow_id is not None:
+            identifier(parent_workflow_id)
         workflow_id = uuid.uuid4().hex
         task_id = uuid.uuid4().hex
         now = _timestamp(self._clock())
@@ -313,14 +578,27 @@ class WorkflowLifecycleStore:
                     (actor.organization_id, source_draft_id)).fetchone()
                 if existing is not None:
                     return _task_from_row(existing)
+            if parent_workflow_id is not None:
+                parent = self._db.execute("""SELECT workflow_id,state,unit_id
+                    FROM workflow_instances
+                    WHERE organization_id=? AND workflow_id=?""",
+                    (actor.organization_id, parent_workflow_id)).fetchone()
+                if parent is None:
+                    raise DuomitError("NOT_FOUND", "Parent workflow is not available")
+                if parent["state"] != "active":
+                    raise DuomitError("CONFLICT", "Parent workflow is not active")
+                if unit_id is None and parent["unit_id"] is not None:
+                    unit_id = parent["unit_id"]
             if not self._active_membership(actor.organization_id, assignee_membership_id):
                 raise DuomitError("INVALID_ASSIGNMENT", "Assignee is not an active organization member")
             self._db.execute("""INSERT INTO workflow_instances
                 (workflow_id,organization_id,title,objective,state,revision,
-                 created_by_membership_id,created_at,updated_at,source_draft_id)
-                VALUES (?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)""", (
+                 created_by_membership_id,created_at,updated_at,source_draft_id,
+                 parent_workflow_id,unit_id)
+                VALUES (?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?)""", (
                     workflow_id, actor.organization_id, title, objective,
                     actor.membership_id, now, now, source_draft_id,
+                    parent_workflow_id, unit_id,
                 ))
             self._db.execute("""INSERT INTO workflow_tasks
                 (task_id,workflow_id,organization_id,title,expected_result,
@@ -331,10 +609,20 @@ class WorkflowLifecycleStore:
                 ))
             self._event(actor, workflow_id, "workflow.started",
                         details={"title": title, "objective": objective,
-                                 "source_draft_id": source_draft_id}, occurred_at=now)
+                                 "source_draft_id": source_draft_id,
+                                 "parent_workflow_id": parent_workflow_id,
+                                 "unit_id": unit_id}, occurred_at=now)
             self._event(actor, workflow_id, "workflow.task_offered", task_id=task_id,
-                        details={"assignee_membership_id": assignee_membership_id,
+                        details={"title": first_task_title,
+                                 "assignee_membership_id": assignee_membership_id,
                                  "expected_result": expected_result}, occurred_at=now)
+            if parent_workflow_id is not None:
+                self._db.execute("""UPDATE workflow_instances SET revision=revision+1,
+                    updated_at=? WHERE workflow_id=?""", (now, parent_workflow_id))
+                self._event(actor, parent_workflow_id, "workflow.child_started",
+                            details={"child_workflow_id": workflow_id, "title": title,
+                                     "unit_id": unit_id}, occurred_at=now)
+            self._rebuild_projections_locked(actor.organization_id)
         return WorkflowTask(workflow_id, task_id, actor.organization_id, title,
                             first_task_title, expected_result, assignee_membership_id,
                             "offered", 1, now, now)
@@ -351,8 +639,10 @@ class WorkflowLifecycleStore:
             self._check_revision(row, expected_revision)
             if row["state"] != "offered":
                 raise DuomitError("CONFLICT", "Task can no longer be accepted")
-            return self._transition(actor, row, state="accepted",
+            task = self._transition(actor, row, state="accepted",
                                     event_type="workflow.task_accepted", now=now)
+            self._rebuild_projections_locked(actor.organization_id)
+            return task
 
     def decline_assignment(self, actor: WorkflowActor, *, task_id: str,
                            expected_revision: int, reason: str) -> WorkflowTask:
@@ -368,10 +658,12 @@ class WorkflowLifecycleStore:
             self._check_revision(row, expected_revision)
             if row["state"] != "offered":
                 raise DuomitError("CONFLICT", "Task can no longer be declined")
-            return self._transition(actor, row, state="declined",
+            task = self._transition(actor, row, state="declined",
                                     event_type="workflow.task_declined", now=now,
                                     changes={"decline_reason": reason},
                                     details={"reason": reason})
+            self._rebuild_projections_locked(actor.organization_id)
+            return task
 
     def submit_task_result(self, actor: WorkflowActor, *, task_id: str,
                            expected_revision: int, result_summary: str) -> WorkflowTask:
@@ -387,16 +679,18 @@ class WorkflowLifecycleStore:
             self._check_revision(row, expected_revision)
             if row["state"] != "accepted":
                 raise DuomitError("CONFLICT", "Only an accepted task can submit a result")
-            return self._transition(actor, row, state="submitted",
+            task = self._transition(actor, row, state="submitted",
                                     event_type="workflow.task_result_submitted", now=now,
                                     changes={"result_summary": result_summary},
                                     details={"result_summary": result_summary})
+            self._rebuild_projections_locked(actor.organization_id)
+            return task
 
     def verify_task_result(self, actor: WorkflowActor, *, task_id: str,
                            expected_revision: int, decision: str,
                            note: str | None = None) -> WorkflowTask:
         """A manager other than the assignee approves or returns a submitted result."""
-        self._require_manager(actor)
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
         identifier(task_id)
         expected_revision = _revision(expected_revision)
         require(decision in VERIFICATION_DECISIONS, "Invalid verification decision")
@@ -409,41 +703,38 @@ class WorkflowLifecycleStore:
         now = _timestamp(self._clock())
         with self._transaction():
             row = self._load_task(actor, task_id)
+            self._require_manager(actor, row["unit_id"])
             if row["assignee_membership_id"] == actor.membership_id:
                 raise DuomitError("FORBIDDEN", "A task result cannot be verified by its assignee")
             self._check_revision(row, expected_revision)
             if row["state"] != "submitted":
                 raise DuomitError("CONFLICT", "Only a submitted result can be verified")
             if decision == "rework":
-                return self._transition(actor, row, state="accepted",
+                task = self._transition(actor, row, state="accepted",
                                         event_type="workflow.task_rework_requested",
                                         now=now, changes={"review_note": note},
                                         details={"note": note})
+                self._rebuild_projections_locked(actor.organization_id)
+                return task
             task = self._transition(actor, row, state="completed",
                                     event_type="workflow.task_result_verified", now=now,
                                     changes={"review_note": note},
                                     details={"note": note} if note else None)
-            open_tasks = self._db.execute("""SELECT COUNT(*) FROM workflow_tasks
-                WHERE workflow_id=? AND state NOT IN ('completed','cancelled')""",
-                (row["workflow_id"],)).fetchone()[0]
-            if open_tasks == 0:
-                self._db.execute("""UPDATE workflow_instances SET state='completed',
-                    revision=revision+1,updated_at=? WHERE workflow_id=?""",
-                    (now, row["workflow_id"]))
-                self._event(actor, row["workflow_id"], "workflow.completed",
-                            details={}, occurred_at=now)
+            self._try_complete_workflow(actor, row["workflow_id"], now)
+            self._rebuild_projections_locked(actor.organization_id)
             return task
 
     def reassign_task(self, actor: WorkflowActor, *, task_id: str, expected_revision: int,
                       assignee_membership_id: str) -> WorkflowTask:
         """Offer a declined, unaccepted or orphaned Task to another active member."""
-        self._require_manager(actor)
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
         identifier(task_id)
         expected_revision = _revision(expected_revision)
         identifier(assignee_membership_id)
         now = _timestamp(self._clock())
         with self._transaction():
             row = self._load_task(actor, task_id)
+            self._require_manager(actor, row["unit_id"])
             self._check_revision(row, expected_revision)
             current_active = self._active_membership(actor.organization_id,
                                                      row["assignee_membership_id"])
@@ -454,7 +745,7 @@ class WorkflowLifecycleStore:
                 raise DuomitError("CONFLICT", "Task is already offered to this member")
             if not self._active_membership(actor.organization_id, assignee_membership_id):
                 raise DuomitError("INVALID_ASSIGNMENT", "Assignee is not an active organization member")
-            return self._transition(
+            task = self._transition(
                 actor, row, state="offered", event_type="workflow.task_reassigned", now=now,
                 changes={"assignee_membership_id": assignee_membership_id,
                          "decline_reason": None, "result_summary": None,
@@ -463,16 +754,17 @@ class WorkflowLifecycleStore:
                          "assignee_membership_id": assignee_membership_id,
                          "previous_state": row["state"]},
             )
+            self._rebuild_projections_locked(actor.organization_id)
+            return task
 
     def workbench(self, actor: WorkflowActor) -> dict:
         require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
         with self._lock:
-            rows = self._db.execute("""SELECT t.*,w.title AS workflow_title
-                FROM workflow_tasks t JOIN workflow_instances w
-                ON w.workflow_id=t.workflow_id
-                WHERE t.organization_id=? AND t.assignee_membership_id=?
-                AND t.state IN ('offered','accepted','submitted')
-                ORDER BY t.updated_at DESC,t.task_id""",
+            rows = self._db.execute("""SELECT *
+                FROM workflow_workbench_projections
+                WHERE organization_id=? AND assignee_membership_id=?
+                AND state IN ('offered','accepted','submitted')
+                ORDER BY updated_at DESC,task_id""",
                 (actor.organization_id, actor.membership_id)).fetchall()
         tasks = [_task_from_row(row).to_public_dict() for row in rows]
         return {
@@ -485,12 +777,17 @@ class WorkflowLifecycleStore:
         }
 
     def workflow_overview(self, actor: WorkflowActor) -> dict:
-        """Manager projection: every Workflow in the organization with its Tasks."""
-        self._require_manager(actor)
+        """Manager projection: Workflows in the actor's managed scope with their Tasks."""
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
+        if not actor.can_manage_workflows and not actor.managed_unit_ids:
+            raise DuomitError("FORBIDDEN", "Workflow management permission is required")
         with self._lock:
             workflows = self._db.execute("""SELECT * FROM workflow_instances
                 WHERE organization_id=? ORDER BY updated_at DESC,workflow_id""",
                 (actor.organization_id,)).fetchall()
+            if not actor.can_manage_workflows:
+                workflows = [row for row in workflows if row["unit_id"] in actor.managed_unit_ids]
+            allowed_ids = {row["workflow_id"] for row in workflows}
             tasks = self._db.execute("""SELECT t.*,w.title AS workflow_title
                 FROM workflow_tasks t
                 JOIN workflow_instances w ON w.workflow_id=t.workflow_id
@@ -498,6 +795,8 @@ class WorkflowLifecycleStore:
                 (actor.organization_id,)).fetchall()
         by_workflow: dict[str, list[dict]] = {}
         for row in tasks:
+            if row["workflow_id"] not in allowed_ids:
+                continue
             item = _task_from_row(row).to_public_dict()
             member = self._membership_reference(actor.organization_id,
                                                 row["assignee_membership_id"])
@@ -509,6 +808,8 @@ class WorkflowLifecycleStore:
             by_workflow.setdefault(row["workflow_id"], []).append(item)
         result = [{
             "workflow_id": row["workflow_id"],
+            "parent_workflow_id": row["parent_workflow_id"],
+            "unit_id": row["unit_id"],
             "title": row["title"],
             "objective": row["objective"],
             "state": row["state"],
@@ -533,15 +834,158 @@ class WorkflowLifecycleStore:
             "workflows": result,
         }
 
+    def project_view(self, actor: WorkflowActor, *,
+                     unit_names: dict[str, str] | None = None,
+                     pending_reviews_by_unit: dict[str, int] | None = None) -> dict:
+        """Layered project management projection tailored to executive, lead, or member scope."""
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
+        unit_names = unit_names or {}
+        pending_reviews_by_unit = pending_reviews_by_unit or {}
+        if actor.can_manage_workflows:
+            view_level = "executive"
+        elif actor.managed_unit_ids:
+            view_level = "lead"
+        else:
+            view_level = "member"
+
+        with self._lock:
+            proj_rows = self._db.execute("""SELECT * FROM workflow_project_projections
+                WHERE organization_id=? ORDER BY updated_at DESC,workflow_id""",
+                (actor.organization_id,)).fetchall()
+            task_rows = self._db.execute("""SELECT t.*,w.title AS workflow_title
+                FROM workflow_tasks t JOIN workflow_instances w
+                ON w.workflow_id=t.workflow_id
+                WHERE t.organization_id=? ORDER BY t.created_at,t.task_id""",
+                (actor.organization_id,)).fetchall()
+
+        proj_by_id = {row["workflow_id"]: dict(row) for row in proj_rows}
+        children_map: dict[str, list[str]] = {}
+        for wf_id, row in proj_by_id.items():
+            parent_id = row["parent_workflow_id"]
+            if parent_id and parent_id in proj_by_id:
+                children_map.setdefault(parent_id, []).append(wf_id)
+
+        if view_level == "executive":
+            visible_ids = set(proj_by_id)
+        elif view_level == "lead":
+            visible_ids = {
+                wf_id for wf_id, row in proj_by_id.items()
+                if row["unit_id"] in actor.managed_unit_ids
+            }
+            # Include descendant child workflows under visible unit workflows.
+            stack = list(visible_ids)
+            while stack:
+                current = stack.pop()
+                for child_id in children_map.get(current, []):
+                    if child_id not in visible_ids:
+                        visible_ids.add(child_id)
+                        stack.append(child_id)
+        else:
+            visible_ids = {
+                row["workflow_id"] for row in task_rows
+                if row["assignee_membership_id"] == actor.membership_id
+            }
+
+        tasks_by_wf: dict[str, list[dict]] = {}
+        for row in task_rows:
+            wf_id = row["workflow_id"]
+            if wf_id not in visible_ids:
+                continue
+            if view_level == "member" and row["assignee_membership_id"] != actor.membership_id:
+                continue
+            item = _task_from_row(row).to_public_dict()
+            member = self._membership_reference(actor.organization_id,
+                                                row["assignee_membership_id"])
+            item["assignee_display_name"] = member["display_name"] if member else None
+            item["assignee_membership_state"] = (
+                "active" if member and member["is_active"] else "inactive"
+            )
+            item["self_assigned"] = row["assignee_membership_id"] == actor.membership_id
+            tasks_by_wf.setdefault(wf_id, []).append(item)
+
+        def build_node(wf_id: str) -> dict:
+            row = proj_by_id[wf_id]
+            child_nodes = [
+                build_node(cid) for cid in children_map.get(wf_id, [])
+                if cid in visible_ids
+            ]
+            unit_id = row["unit_id"]
+            node = {
+                "workflow_id": wf_id,
+                "parent_workflow_id": row["parent_workflow_id"],
+                "unit_id": unit_id,
+                "unit_name": unit_names.get(unit_id) if unit_id else None,
+                "title": row["title"],
+                "objective": row["objective"],
+                "state": row["state"],
+                "total_tasks": row["total_tasks"],
+                "completed_tasks": row["completed_tasks"],
+                "submitted_tasks": row["submitted_tasks"],
+                "accepted_tasks": row["accepted_tasks"],
+                "offered_tasks": row["offered_tasks"],
+                "declined_tasks": row["declined_tasks"],
+                "child_count": row["child_count"],
+                "completed_child_count": row["completed_child_count"],
+                "verified_progress_pct": row["verified_progress_pct"],
+                "updated_at": row["updated_at"],
+                "children": child_nodes,
+                "tasks": tasks_by_wf.get(wf_id, []),
+            }
+            return node
+
+        roots = [
+            build_node(wf_id) for wf_id in proj_by_id
+            if wf_id in visible_ids
+            and (proj_by_id[wf_id]["parent_workflow_id"] not in visible_ids)
+        ]
+
+        if view_level == "executive":
+            pending_reviews = sum(pending_reviews_by_unit.values())
+        elif view_level == "lead":
+            pending_reviews = sum(
+                pending_reviews_by_unit.get(uid, 0) for uid in actor.managed_unit_ids
+            )
+        else:
+            pending_reviews = 0
+
+        if view_level == "member":
+            my_tasks = [t for wf_id in visible_ids for t in tasks_by_wf.get(wf_id, [])]
+            verified_done = sum(t["state"] == "completed" for t in my_tasks)
+            submitted_pending = sum(t["state"] == "submitted" for t in my_tasks)
+            needs_attention = sum(t["state"] == "offered" for t in my_tasks)
+        else:
+            verified_done = sum(node["completed_tasks"] for node in roots)
+            submitted_pending = sum(node["submitted_tasks"] for node in roots)
+            needs_attention = sum(node["declined_tasks"] for node in roots) + pending_reviews
+
+        return {
+            "view_level": view_level,
+            "summary": {
+                "projects": len(roots),
+                "active_workflows": sum(
+                    proj_by_id[wf_id]["state"] == "active" for wf_id in visible_ids
+                ),
+                "verified_completed_tasks": verified_done,
+                "submitted_pending_verification": submitted_pending,
+                "needs_attention": needs_attention,
+                "pending_draft_reviews": pending_reviews,
+            },
+            "projects": roots,
+        }
+
     def list_events(self, actor: WorkflowActor, workflow_id: str) -> list[dict]:
         require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
         identifier(workflow_id)
         with self._lock:
+            wf = self._db.execute("""SELECT unit_id FROM workflow_instances
+                WHERE organization_id=? AND workflow_id=?""",
+                (actor.organization_id, workflow_id)).fetchone()
             if not actor.can_manage_workflows:
+                manages_wf = wf is not None and actor.manages_unit(wf["unit_id"])
                 participant = self._db.execute("""SELECT 1 FROM workflow_tasks
                     WHERE organization_id=? AND workflow_id=? AND assignee_membership_id=?""",
                     (actor.organization_id, workflow_id, actor.membership_id)).fetchone()
-                if participant is None:
+                if not manages_wf and participant is None:
                     raise DuomitError("NOT_FOUND", "Workflow is not available")
             rows = self._db.execute("""SELECT * FROM workflow_events
                 WHERE organization_id=? AND workflow_id=?

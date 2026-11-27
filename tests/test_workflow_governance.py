@@ -225,6 +225,32 @@ class WorkflowGovernanceTests(unittest.TestCase):
         self.assertNotIn("workflow_instances", source)
         self.assertNotIn("workflow_tasks", source)
 
+    def test_child_draft_carries_parent_workflow_and_actor_scope_port_reports_units(self):
+        parent_task = self.workflow.start_workflow(
+            WorkflowActor(self.owner.organization_id, self.owner.principal_id,
+                          self.owner.membership_id, True),
+            title="母项目", objective="总体目标", first_task_title="母任务",
+            expected_result="母交付", assignee_membership_id=self.member.membership_id,
+            unit_id=self.unit["unit_id"],
+        )
+        draft = self.governance.create_draft(
+            self.member, unit_id=self.unit["unit_id"], title="子阶段流程",
+            objective="细化子任务", first_task_title="执行子任务",
+            expected_result="子交付", first_assignee_membership_id=self.member.membership_id,
+            mode="manual", parent_workflow_id=parent_task.workflow_id,
+        )
+        self.assertEqual(draft.parent_workflow_id, parent_task.workflow_id)
+        submitted = self.governance.submit_draft(
+            self.member, draft_id=draft.draft_id, expected_revision=1
+        )
+        owner_scope = self.governance.actor_scope(self.owner)
+        self.assertIn(self.unit["unit_id"], owner_scope["lead_unit_ids"])
+        self.assertEqual(owner_scope["pending_reviews_by_unit"][self.unit["unit_id"]], 1)
+        member_scope = self.governance.actor_scope(self.member)
+        self.assertEqual(member_scope["lead_unit_ids"], ())
+        self.assertIn(self.unit["unit_id"], member_scope["member_unit_ids"])
+        self.assertEqual(submitted.parent_workflow_id, parent_task.workflow_id)
+
 
 if __name__ == "__main__":
     unittest.main()

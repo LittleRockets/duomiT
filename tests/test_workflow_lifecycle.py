@@ -300,6 +300,147 @@ class WorkflowLifecycleTests(unittest.TestCase):
         connection.close()
         self.assertTrue({"result_summary", "review_note", "decline_reason"} <= columns)
 
+    def test_parent_workflow_waits_for_child_verification_and_cascades_rollup(self):
+        second = self.second_member()
+        parent_task = self.workflow.start_workflow(
+            self.owner, title="年度交付项目", objective="完成大客户年度交付",
+            first_task_title="总体方案评审", expected_result="方案签字件",
+            assignee_membership_id=self.member.membership_id, unit_id="unit-delivery",
+        )
+        child_task = self.workflow.start_workflow(
+            self.owner, title="现场部署子流程", objective="完成现场环境部署",
+            first_task_title="执行现场部署", expected_result="部署验收单",
+            assignee_membership_id=second.membership_id,
+            parent_workflow_id=parent_task.workflow_id, unit_id="unit-delivery",
+        )
+        # Complete parent's own task, while child is only submitted (not yet verified).
+        self.workflow.accept_assignment(self.member, task_id=parent_task.task_id, expected_revision=1)
+        self.workflow.submit_task_result(self.member, task_id=parent_task.task_id,
+                                         expected_revision=2, result_summary="方案已签字")
+        self.workflow.verify_task_result(self.owner, task_id=parent_task.task_id,
+                                         expected_revision=3, decision="approve")
+        self.workflow.accept_assignment(second, task_id=child_task.task_id, expected_revision=1)
+        self.workflow.submit_task_result(second, task_id=child_task.task_id,
+                                         expected_revision=2, result_summary="已部署待验收")
+
+        executive = self.workflow.project_view(self.owner, unit_names={"unit-delivery": "交付部"})
+        self.assertEqual(executive["view_level"], "executive")
+        root = executive["projects"][0]
+        self.assertEqual(root["state"], "active")
+        self.assertEqual(root["total_tasks"], 2)
+        self.assertEqual(root["completed_tasks"], 1)
+        self.assertEqual(root["submitted_tasks"], 1)
+        self.assertEqual(root["verified_progress_pct"], 50)
+        self.assertEqual(root["child_count"], 1)
+        self.assertEqual(root["completed_child_count"], 0)
+        self.assertEqual(root["children"][0]["workflow_id"], child_task.workflow_id)
+
+        # Verifying the child task completes child and cascades completion to parent.
+        self.workflow.verify_task_result(self.owner, task_id=child_task.task_id,
+                                         expected_revision=3, decision="approve")
+        executive_done = self.workflow.project_view(self.owner, unit_names={"unit-delivery": "交付部"})
+        root_done = executive_done["projects"][0]
+        self.assertEqual(root_done["state"], "completed")
+        self.assertEqual(root_done["completed_tasks"], 2)
+        self.assertEqual(root_done["submitted_tasks"], 0)
+        self.assertEqual(root_done["completed_child_count"], 1)
+        self.assertEqual(root_done["verified_progress_pct"], 100)
+        parent_events = [e["event_type"] for e in self.workflow.list_events(
+            self.owner, parent_task.workflow_id
+        )]
+        self.assertIn("workflow.child_started", parent_events)
+        self.assertIn("workflow.child_completed", parent_events)
+        self.assertEqual(parent_events[-1], "workflow.completed")
+
+    def test_layered_project_view_enforces_executive_lead_and_member_boundaries(self):
+        second = self.second_member()
+        lead_a = WorkflowActor("organization-one", self.member.principal_id,
+                               self.member.membership_id, False, ("unit-a",))
+        wf_a = self.workflow.start_workflow(
+            self.owner, title="A单元项目", objective="A目标",
+            first_task_title="A任务", expected_result="A产物",
+            assignee_membership_id=second.membership_id, unit_id="unit-a",
+        )
+        wf_b = self.workflow.start_workflow(
+            self.owner, title="B单元项目", objective="B目标",
+            first_task_title="B任务", expected_result="B产物",
+            assignee_membership_id=self.member.membership_id, unit_id="unit-b",
+        )
+        # Executive sees both projects.
+        exec_view = self.workflow.project_view(
+            self.owner,
+            unit_names={"unit-a": "研发部", "unit-b": "交付部"},
+            pending_reviews_by_unit={"unit-a": 2, "unit-b": 1},
+        )
+        self.assertEqual(exec_view["view_level"], "executive")
+        self.assertEqual(exec_view["summary"]["projects"], 2)
+        self.assertEqual(exec_view["summary"]["pending_draft_reviews"], 3)
+
+        # Lead of unit-a sees ONLY unit-a, and cannot manage unit-b tasks.
+        lead_view = self.workflow.project_view(
+            lead_a,
+            unit_names={"unit-a": "研发部", "unit-b": "交付部"},
+            pending_reviews_by_unit={"unit-a": 2, "unit-b": 1},
+        )
+        self.assertEqual(lead_view["view_level"], "lead")
+        self.assertEqual([p["workflow_id"] for p in lead_view["projects"]], [wf_a.workflow_id])
+        self.assertEqual(lead_view["summary"]["pending_draft_reviews"], 2)
+        self.workflow.accept_assignment(second, task_id=wf_a.task_id, expected_revision=1)
+        self.workflow.submit_task_result(second, task_id=wf_a.task_id,
+                                         expected_revision=2, result_summary="A完成")
+        verified = self.workflow.verify_task_result(
+            lead_a, task_id=wf_a.task_id, expected_revision=3, decision="approve"
+        )
+        self.assertEqual(verified.state, "completed")
+        self.assertCode("FORBIDDEN", self.workflow.reassign_task, actor=lead_a,
+                        task_id=wf_b.task_id, expected_revision=1,
+                        assignee_membership_id=second.membership_id)
+
+        # Ordinary member (second) sees ONLY workflows they participate in (wf_a), not wf_b.
+        member_view = self.workflow.project_view(second)
+        self.assertEqual(member_view["view_level"], "member")
+        self.assertEqual([p["workflow_id"] for p in member_view["projects"]], [wf_a.workflow_id])
+        self.assertEqual(member_view["summary"]["verified_completed_tasks"], 1)
+
+    def test_projections_rebuild_identically_from_events_after_deletion(self):
+        second = self.second_member()
+        parent = self.workflow.start_workflow(
+            self.owner, title="主项目", objective="主目标",
+            first_task_title="主任务", expected_result="主交付",
+            assignee_membership_id=self.member.membership_id, unit_id="unit-x",
+        )
+        child = self.workflow.start_workflow(
+            self.owner, title="子项目", objective="子目标",
+            first_task_title="子任务", expected_result="子交付",
+            assignee_membership_id=second.membership_id,
+            parent_workflow_id=parent.workflow_id, unit_id="unit-x",
+        )
+        self.workflow.accept_assignment(self.member, task_id=parent.task_id, expected_revision=1)
+        self.workflow.accept_assignment(second, task_id=child.task_id, expected_revision=1)
+        self.workflow.submit_task_result(second, task_id=child.task_id,
+                                         expected_revision=2, result_summary="子交付完成")
+
+        before_workbench = self.workflow.workbench(self.member)
+        before_projects = self.workflow.project_view(self.owner, unit_names={"unit-x": "X组"})
+
+        # Wipe both projection tables directly to prove they are disposable caches.
+        conn = sqlite3.connect(self.database)
+        conn.execute("DELETE FROM workflow_project_projections")
+        conn.execute("DELETE FROM workflow_workbench_projections")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.workflow.workbench(self.member)["tasks"], [])
+        self.assertEqual(self.workflow.project_view(self.owner)["projects"], [])
+
+        stats = self.workflow.rebuild_projections(self.owner)
+        self.assertEqual(stats["workflows"], 2)
+        self.assertEqual(stats["workbench_tasks"], 2)
+        self.assertEqual(self.workflow.workbench(self.member), before_workbench)
+        self.assertEqual(
+            self.workflow.project_view(self.owner, unit_names={"unit-x": "X组"}),
+            before_projects,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
