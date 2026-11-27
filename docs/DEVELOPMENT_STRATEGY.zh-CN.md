@@ -71,7 +71,7 @@ ADR 必须说明被影响的产品公理、候选方案、选择理由、失败�
 | UI | Tkinter 桌面参考壳层和 FlowDraft 编辑器 | 仅作参考适配器，不作为核心架构；新增独立只读架构验收台 |
 | 测试 | unittest、边界测试和大量安全负例 | 保留并扩展为阶段证据、故障测试和视觉回归体系 |
 
-2026 年 11 月 24 日的首次本地审计使用 Python 3.10，发现 161 个测试，其中 158 个通过，3 个本地 HTTP 测试因当前受限环境不允许绑定回环端口而报错；该结果只用于识别遗留测试规模，不能作为正式支持基线。将最低版本提升到 Python 3.14 后，使用 Python 3.14.4 完成了全仓语法编译；截至 2026 年 11 月 26 日，186 个不依赖 Tk 的测试已在允许本机回环端口的环境全部通过。当前解释器未包含可选 `_tkinter` 组件，旧桌面适配器的 8 个测试仍需在完整 Tk 环境验证。P0 必须保持内核测试不受可选 UI 依赖阻塞，并为桌面适配器建立独立环境基线。
+2026 年 11 月 24 日的首次本地审计使用 Python 3.10，发现 161 个测试，其中 158 个通过，3 个本地 HTTP 测试因当前受限环境不允许绑定回环端口而报错；该结果只用于识别遗留测试规模，不能作为正式支持基线。将最低版本提升到 Python 3.14 后，使用 Python 3.14.4 完成了全仓语法编译；截至 2026 年 11 月 27 日，200 个不依赖 Tk 的测试已在允许本机回环端口的环境全部通过。当前解释器未包含可选 `_tkinter` 组件，旧桌面适配器的 8 个测试仍需在完整 Tk 环境验证。P0 必须保持内核测试不受可选 UI 依赖阻塞，并为桌面适配器建立独立环境基线。
 
 ### 代码处理分类
 
@@ -637,7 +637,9 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 
 ### 当前实现进度
 
-2026 年 11 月 26 日完成首个 Workflow 内核切片：普通成员不能启动 Workflow，Task 必须随 Workflow 原子创建，只有被分配人能接受，所有 Task Command 使用修订号拒绝重复或过期操作，并为每个被接受的 Command 追加 Workflow 事件。同日完成第二个增量，把命令接入管理员入口和成员工作台：
+截至 2026 年 11 月 27 日，P3 已完成两个连续纵向增量。普通成员不能直接启动正式 Workflow；管理员通过 `StartWorkflow` 语义原子创建 Workflow 与首个 Task，Task 在存储和公开契约中都必须携带 `workflow_id`。负责人工作台只投影当前 Membership 的 Workflow Task，所有 Task Command 使用修订号拒绝重复或过期操作，并为每个被接受的 Command 追加按流内序号排序的 Workflow 事件。Workflow 模块不查询身份模块私有表，只通过公开的“有效 Membership”与“最小成员引用”能力端口确认负责人资格并显示必要信息。
+
+第二个增量把最小责任与验收闭环接入管理员入口和成员工作台：
 
 - 新增 `DeclineAssignment`（必须附原因）、`SubmitTaskResult`、`VerifyTaskResult`（通过或附说明退回返工）和管理员 `ReassignTask`；`SUBMITTED` 只能经由非提交人的管理员验收才能成为 `COMPLETED`，Workflow 内全部 Task 完成后 Workflow 自动完成。
 - 已接受但负责人 Membership 被暂停或移除的 Task 可由管理员重新分配；负责人仍有效时已接受的 Task 不能被直接夺走，交接流程留待后续增量。
@@ -645,7 +647,7 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 - Workflow 事件只对管理员和该 Workflow 的参与者可见；HTTP 写入全部要求有效会话与 CSRF，修订冲突返回 409，无效分配返回 422。
 - 首个切片创建的 SQLite 数据库以追加列方式迁移。
 
-本增量不代表 P3 完成。目标草稿与组织目标 Artifact、多 Task Workflow、候选接收者与验收者角色、`ReportTaskProgress`、`RequestTaskSupport`、`SubmitTaskArtifact`、`RequestTaskHandoff`、取消请求、投影删除后从事件重建、独立的 Workflow 管理角色（当前暂由 Owner 与身份管理员承担）以及旧顶级 Task 路径的阻断仍属于后续工作。
+上述两个增量仍不代表 P3 完成。目标草稿与组织目标 Artifact、多 Task Workflow、候选接收者与验收者角色、`ReportTaskProgress`、`RequestTaskSupport`、`SubmitTaskArtifact`、`RequestTaskHandoff`、取消请求、投影删除后从事件重建、独立的 Workflow 管理角色（当前暂由 Owner 与身份管理员承担）以及旧顶级 Task 路径的阻断仍属于后续工作。
 
 #### 2026-11-26 逻辑对齐后的 P3 后续切片规划
 
@@ -670,6 +672,7 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 ### 自动化验收
 
 - 不存在没有 `organization_id` 和 `workflow_id` 的正式 Task。
+- Workflow 模块只能通过公开 Membership 能力端口确认负责人，不得直接查询身份模块私有表。
 - `Identity Administrator` 不因身份管理角色自动获得业务工作流分发或审批权。
 - 普通成员可以创建工作流草案（含从 0 搭建），但未经上级/策略批准不得直接进入运行态。
 - 客户端不能直接把 Task 改为完成；`SUBMITTED` 必须经过独立验收才能成为 `COMPLETED`。

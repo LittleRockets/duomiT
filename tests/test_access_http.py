@@ -422,6 +422,80 @@ class AccessHttpTests(unittest.TestCase):
         }, owner)
         self.assertEqual((status, body["code"]), (422, "INVALID_ASSIGNMENT"))
 
+    def test_member_draft_is_reviewed_and_instantiated_by_unit_lead(self):
+        owner = self.login()
+        status, body = self.post("/api/admin/members", {
+            "login_name": "member@example.com", "display_name": "Member",
+            "password": "Member-password-2026", "account_type": "member",
+        }, owner)
+        self.assertEqual(status, 200)
+        member_id = body["member"]["membership_id"]
+        owner_id = owner[0]["session"]["membership_id"]
+        status, body = self.post("/api/governance/units", {
+            "name": "客户交付", "lead_membership_id": owner_id,
+            "member_membership_ids": [member_id],
+        }, owner)
+        self.assertEqual(status, 200)
+        unit_id = body["unit"]["unit_id"]
+
+        member = self.login("member@example.com", "Member-password-2026")
+        status, _, raw = self.request(
+            "GET", "/api/governance", headers={"Cookie": member[1]}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["units"][0]["name"], "客户交付")
+        status, body = self.post("/api/governance/drafts", {
+            "unit_id": unit_id, "title": "上线准备",
+            "objective": "形成可验收的上线准备包",
+            "first_task_title": "整理上线清单", "expected_result": "完整清单",
+            "first_assignee_membership_id": member_id, "mode": "manual",
+        }, member)
+        self.assertEqual(status, 200)
+        draft = body["draft"]
+        status, body = self.post("/api/governance/drafts/submit", {
+            "draft_id": draft["draft_id"], "expected_revision": draft["revision"],
+        }, member)
+        self.assertEqual((status, body["draft"]["state"]), (200, "submitted"))
+
+        status, _, raw = self.request(
+            "GET", "/api/governance", headers={"Cookie": owner[1]}
+        )
+        review = json.loads(raw)["reviews"][0]
+        status, body = self.post("/api/governance/drafts/review", {
+            "draft_id": review["draft_id"], "expected_revision": review["revision"],
+            "decision": "approve", "note": "目标与验收条件清晰",
+        }, owner)
+        self.assertEqual((status, body["draft"]["state"]), (200, "instantiated"))
+        self.assertTrue(body["draft"]["workflow_id"])
+        status, _, raw = self.request(
+            "GET", "/api/workbench", headers={"Cookie": member[1]}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["summary"]["pending_decisions"], 1)
+
+    def test_identity_administrator_has_no_implicit_workflow_authority(self):
+        owner = self.login()
+        status, body = self.post("/api/admin/members", {
+            "login_name": "identity@example.com", "display_name": "Identity Admin",
+            "password": "Identity-password-2026", "account_type": "administrator",
+        }, owner)
+        self.assertEqual(status, 200)
+        admin_id = body["member"]["membership_id"]
+        identity_admin = self.login("identity@example.com", "Identity-password-2026")
+        self.assertTrue(identity_admin[0]["session"]["can_manage_identity"])
+        self.assertFalse(identity_admin[0]["session"]["can_manage_workflows"])
+        status, body = self.post("/api/workflows/start", {
+            "title": "Unauthorized", "objective": "Must fail",
+            "first_task_title": "Task", "expected_result": "Nothing",
+            "assignee_membership_id": admin_id,
+        }, identity_admin)
+        self.assertEqual((status, body["code"]), (403, "FORBIDDEN"))
+        status, body = self.post("/api/governance/units", {
+            "name": "Unauthorized", "lead_membership_id": admin_id,
+            "member_membership_ids": [],
+        }, identity_admin)
+        self.assertEqual((status, body["code"]), (403, "FORBIDDEN"))
+
 
 if __name__ == "__main__":
     unittest.main()

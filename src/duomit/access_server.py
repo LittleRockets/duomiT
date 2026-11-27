@@ -20,9 +20,11 @@ from .access_control import (
     OrganizationAccessStore,
     ROLE_IDENTITY_ADMINISTRATOR,
     ROLE_MEMBER,
+    ROLE_ORGANIZATION_OWNER,
 )
 from .contracts import fields, strict_json
 from .errors import DuomitError, require
+from .workflow_governance import GovernanceActor, WorkflowGovernanceStore
 from .workflow_lifecycle import WorkflowActor, WorkflowLifecycleStore
 
 
@@ -32,9 +34,11 @@ _CSRF_COOKIE_NAME = "duomit_csrf"
 
 class AccessApplication:
     def __init__(self, store: OrganizationAccessStore,
-                 workflow_store: WorkflowLifecycleStore | None = None):
+                 workflow_store: WorkflowLifecycleStore | None = None,
+                 governance_store: WorkflowGovernanceStore | None = None):
         self.store = store
         self.workflow_store = workflow_store
+        self.governance_store = governance_store
 
     @staticmethod
     def _workflow_actor(context) -> WorkflowActor:
@@ -42,8 +46,25 @@ class AccessApplication:
             context.organization_id,
             context.principal_id,
             context.membership_id,
-            context.is_administrator,
+            ROLE_ORGANIZATION_OWNER in context.roles,
         )
+
+    @staticmethod
+    def _governance_actor(context) -> GovernanceActor:
+        return GovernanceActor(
+            context.organization_id,
+            context.principal_id,
+            context.membership_id,
+            ROLE_ORGANIZATION_OWNER in context.roles,
+        )
+
+    @staticmethod
+    def _session_payload(context) -> dict:
+        payload = context.to_public_dict()
+        payload["can_manage_identity"] = context.is_administrator
+        payload["can_manage_workflows"] = ROLE_ORGANIZATION_OWNER in context.roles
+        payload["can_use_governance"] = True
+        return payload
 
     def _workflow_command_context(self, access_token, csrf_token):
         """Workflow writes always need an authenticated, CSRF-verified session."""
@@ -67,12 +88,12 @@ class AccessApplication:
             return {
                 "access_token": grant.access_token,
                 "csrf_token": grant.csrf_token,
-                "session": grant.context.to_public_dict(),
+                "session": self._session_payload(grant.context),
                 "destination": "admin" if grant.context.is_administrator else "workbench",
             }
         if method == "GET" and path == "session":
             context = self.store.authenticate(access_token)
-            return {"session": context.to_public_dict(),
+            return {"session": self._session_payload(context),
                     "destination": "admin" if context.is_administrator else "workbench"}
         if method == "POST" and path == "session/renew":
             self.store.validate_csrf(access_token, csrf_token)
@@ -81,7 +102,7 @@ class AccessApplication:
             return {
                 "access_token": grant.access_token,
                 "csrf_token": grant.csrf_token,
-                "session": grant.context.to_public_dict(),
+                "session": self._session_payload(grant.context),
                 "renewed": True,
             }
         if method == "GET" and path == "workbench":
@@ -168,6 +189,86 @@ class AccessApplication:
                 assignee_membership_id=data["assignee_membership_id"],
             )
             return {"workflow_task": task.to_public_dict()}
+        if method == "GET" and path == "governance":
+            require(self.governance_store is not None,
+                    "Workflow governance service is unavailable")
+            context = self.store.authenticate(access_token)
+            return self.governance_store.dashboard(self._governance_actor(context))
+        if method == "POST" and path == "governance/units":
+            require(self.governance_store is not None,
+                    "Workflow governance service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"name", "lead_membership_id", "member_membership_ids"},
+                   {"parent_unit_id"})
+            require(isinstance(data["member_membership_ids"], list),
+                    "Unit members must be a list")
+            unit = self.governance_store.create_unit(
+                self._governance_actor(context), name=data["name"],
+                lead_membership_id=data["lead_membership_id"],
+                member_membership_ids=tuple(data["member_membership_ids"]),
+                parent_unit_id=data.get("parent_unit_id"),
+            )
+            return {"unit": unit}
+        if method == "POST" and path == "governance/drafts":
+            require(self.governance_store is not None,
+                    "Workflow governance service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"unit_id", "title", "objective", "first_task_title",
+                          "expected_result", "first_assignee_membership_id", "mode"})
+            draft = self.governance_store.create_draft(
+                self._governance_actor(context), **data
+            )
+            return {"draft": draft.to_public_dict()}
+        if method == "POST" and path == "governance/drafts/update":
+            require(self.governance_store is not None,
+                    "Workflow governance service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"draft_id", "expected_revision", "title", "objective",
+                          "first_task_title", "expected_result",
+                          "first_assignee_membership_id", "mode"})
+            draft = self.governance_store.update_draft(
+                self._governance_actor(context), **data
+            )
+            return {"draft": draft.to_public_dict()}
+        if method == "POST" and path == "governance/drafts/submit":
+            require(self.governance_store is not None,
+                    "Workflow governance service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"draft_id", "expected_revision"})
+            draft = self.governance_store.submit_draft(
+                self._governance_actor(context), **data
+            )
+            return {"draft": draft.to_public_dict()}
+        if method == "POST" and path == "governance/drafts/review":
+            require(self.governance_store is not None,
+                    "Workflow governance service is unavailable")
+            require(self.workflow_store is not None, "Workflow service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            fields(data, {"draft_id", "expected_revision", "decision"}, {"note"})
+            governance_actor = self._governance_actor(context)
+
+            def instantiate(approved):
+                task = self.workflow_store.start_workflow(
+                    WorkflowActor(
+                        context.organization_id, context.principal_id,
+                        context.membership_id, True,
+                    ),
+                    title=approved.title,
+                    objective=approved.objective,
+                    first_task_title=approved.first_task_title,
+                    expected_result=approved.expected_result,
+                    assignee_membership_id=approved.first_assignee_membership_id,
+                    source_draft_id=approved.draft_id,
+                )
+                return task.workflow_id
+
+            draft = self.governance_store.review_draft(
+                governance_actor, draft_id=data["draft_id"],
+                expected_revision=data["expected_revision"],
+                decision=data["decision"], note=data.get("note"),
+                instantiate=instantiate if data["decision"] == "approve" else None,
+            )
+            return {"draft": draft.to_public_dict()}
         if method == "GET" and path == "account":
             return {"account": self.store.account_summary(access_token)}
         if method == "POST" and path == "account/password":
@@ -283,8 +384,17 @@ def _read_page() -> str:
 def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port: int = 8780,
                          public_origin: str | None = None, secure_cookie: bool = False):
     store = OrganizationAccessStore(database)
-    workflow_store = WorkflowLifecycleStore(database)
-    application = AccessApplication(store, workflow_store)
+    workflow_store = WorkflowLifecycleStore(
+        database,
+        membership_resolver=store.is_active_membership,
+        membership_projector=store.membership_reference,
+    )
+    governance_store = WorkflowGovernanceStore(
+        database,
+        membership_resolver=store.is_active_membership,
+        membership_projector=store.membership_reference,
+    )
+    application = AccessApplication(store, workflow_store, governance_store)
     page = _read_page()
 
     class Handler(BaseHTTPRequestHandler):
@@ -377,6 +487,7 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
                 "INVITATION_INVALID": 400,
                 "INVALID_ASSIGNMENT": 422,
                 "REAUTHENTICATION_REQUIRED": 401,
+                "DEPENDENCY_UNAVAILABLE": 503,
             }
             self._json(statuses.get(error.code, 400),
                        {"code": error.code, "message": error.message},
@@ -452,9 +563,12 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
             original_close()
         finally:
             try:
-                workflow_store.close()
+                governance_store.close()
             finally:
-                store.close()
+                try:
+                    workflow_store.close()
+                finally:
+                    store.close()
 
     server.server_close = close
     return server

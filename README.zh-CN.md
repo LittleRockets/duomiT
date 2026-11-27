@@ -79,7 +79,7 @@ python -m duomit.access_server --database build/access.sqlite3 --port 8780
 | --- | --- |
 | **基础契约** | 版本化组织上下文、不可变引用、脱敏事件、Schema 兼容性检查与持久化配置快照。 |
 | **组织身份** | 一次性 Owner 初始化、限时一次性成员邀请的生成/撤销/重新签发、自行设密与修改密码、管理员与普通成员统一登录、Membership 与 Role Binding 授权、带绝对重新认证上限的短期 Access Session 安全续期、本人会话清单与单设备退出、密码变更后全设备会话撤销、退出与撤权即时失效、登录限速和追加式身份审计。 |
-| **Workflow 任务** | Task 只随 Workflow 原子创建；管理员在独立的 Workflow 管理页启动 Workflow、验收或退回已提交结果、重新分配被拒绝或负责人已停用的任务，成员在工作台接受、附原因拒绝和提交结果。所有 Command 都校验修订号、要求 CSRF 并追加 Workflow 事件；结果不能由提交人本人验收完成。 |
+| **Workflow 任务与工作台** | Task 只随 Workflow 原子创建，并通过公开能力端口校验有效 Membership；管理员在独立的 Workflow 管理页启动 Workflow、验收或退回已提交结果、重新分配被拒绝或负责人已停用的任务，成员在个人范围工作台接受、附原因拒绝和提交结果。所有 Command 都校验修订号、要求 CSRF 并追加按流排序的 Workflow 事件；结果不能由提交人本人验收完成。 |
 | **本机工作区** | 组织范围内的本机 Project/Task 录入路径。 |
 | **任务规划输入** | 不可变 TaskRevision、交付物与 blocking 验收门槛、乐观并发校验。 |
 | **任务材料** | 不可变 Artifact、精确版本 ResourceGrant、撤权复核与 ContextPackage 引用。 |
