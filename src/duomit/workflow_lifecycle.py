@@ -21,6 +21,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -37,6 +38,7 @@ TASK_STATES = ("blocked", "offered", "accepted", "submitted", "completed", "decl
 VERIFICATION_DECISIONS = ("approve", "rework")
 HANDOFF_DECISIONS = ("accept", "decline")
 EXECUTOR_TYPES = ("human", "agent", "tool")
+ARTIFACT_MEDIA_TYPES = ("text/plain", "text/markdown", "application/json", "text/csv")
 _OPEN_TASK_STATES = ("offered", "accepted", "submitted")
 
 
@@ -103,6 +105,7 @@ class WorkflowTask:
     progress_note: str | None = None
     handoff_target_membership_id: str | None = None
     handoff_note: str | None = None
+    support_note: str | None = None
 
     def to_public_dict(self) -> dict:
         return {
@@ -127,6 +130,7 @@ class WorkflowTask:
             "progress_note": self.progress_note,
             "handoff_target_membership_id": self.handoff_target_membership_id,
             "handoff_note": self.handoff_note,
+            "support_note": self.support_note,
         }
 
 
@@ -146,6 +150,7 @@ def _task_from_row(row: sqlite3.Row) -> WorkflowTask:
         row["progress_note"] if "progress_note" in keys else None,
         row["handoff_target_membership_id"] if "handoff_target_membership_id" in keys else None,
         row["handoff_note"] if "handoff_note" in keys else None,
+        row["support_note"] if "support_note" in keys else None,
     )
 
 
@@ -282,6 +287,7 @@ class WorkflowLifecycleStore:
             ("progress_note", "TEXT"),
             ("handoff_target_membership_id", "TEXT"),
             ("handoff_note", "TEXT"),
+            ("support_note", "TEXT"),
         ):
             if column not in task_columns:
                 self._db.execute(f"ALTER TABLE workflow_tasks ADD COLUMN {column} {col_type}")
@@ -359,11 +365,29 @@ class WorkflowLifecycleStore:
             ("progress_note", "TEXT"),
             ("handoff_target_membership_id", "TEXT"),
             ("handoff_note", "TEXT"),
+            ("support_note", "TEXT"),
         ):
             if column not in wb_columns:
                 self._db.execute(
                     f"ALTER TABLE workflow_workbench_projections ADD COLUMN {column} {col_type}"
                 )
+        self._db.executescript("""
+            CREATE TABLE IF NOT EXISTS workflow_task_artifacts (
+                artifact_id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                workflow_id TEXT NOT NULL REFERENCES workflow_instances(workflow_id),
+                task_id TEXT NOT NULL REFERENCES workflow_tasks(task_id),
+                title TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                byte_size INTEGER NOT NULL,
+                submitted_by_membership_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS workflow_task_artifacts_task
+                ON workflow_task_artifacts(organization_id,task_id,created_at);
+        """)
 
     def close(self) -> None:
         self._db.close()
@@ -467,6 +491,7 @@ class WorkflowLifecycleStore:
             tuple(json.loads(values.get("depends_on_json") or "[]")),
             int(values.get("progress_percent") or 0), values.get("progress_note"),
             values.get("handoff_target_membership_id"), values.get("handoff_note"),
+            values.get("support_note"),
         )
 
     def _unblock_downstream_tasks(self, actor: WorkflowActor, workflow_id: str,
@@ -579,6 +604,7 @@ class WorkflowLifecycleStore:
                     "progress_note": None,
                     "handoff_target_membership_id": None,
                     "handoff_note": None,
+                    "support_note": None,
                     "created_at": occurred_at,
                     "updated_at": occurred_at,
                 }
@@ -600,6 +626,10 @@ class WorkflowLifecycleStore:
                 elif event_type == "workflow.task_progress_reported":
                     item["progress_percent"] = int(details.get("progress_percent", 0))
                     item["progress_note"] = details.get("note")
+                elif event_type == "workflow.task_support_requested":
+                    item["support_note"] = details.get("reason")
+                elif event_type == "workflow.task_artifact_submitted":
+                    pass
                 elif event_type == "workflow.task_handoff_requested":
                     item["handoff_target_membership_id"] = details.get("target_membership_id")
                     item["handoff_note"] = details.get("note")
@@ -617,6 +647,7 @@ class WorkflowLifecycleStore:
                     item["result_summary"] = details.get("result_summary")
                     item["handoff_target_membership_id"] = None
                     item["handoff_note"] = None
+                    item["support_note"] = None
                 elif event_type == "workflow.task_rework_requested":
                     item["state"] = "accepted"
                     item["review_note"] = details.get("note")
@@ -627,6 +658,7 @@ class WorkflowLifecycleStore:
                     item["state"] = "cancelled"
                     item["handoff_target_membership_id"] = None
                     item["handoff_note"] = None
+                    item["support_note"] = None
                 elif event_type == "workflow.task_reassigned":
                     item["state"] = "offered"
                     item["assignee_membership_id"] = details.get(
@@ -637,6 +669,7 @@ class WorkflowLifecycleStore:
                     item["review_note"] = None
                     item["handoff_target_membership_id"] = None
                     item["handoff_note"] = None
+                    item["support_note"] = None
 
         children_by_parent: dict[str, list[str]] = {}
         for wf_id, wf in workflows.items():
@@ -705,8 +738,8 @@ class WorkflowLifecycleStore:
                      expected_result,assignee_membership_id,state,revision,
                      result_summary,review_note,decline_reason,created_at,updated_at,
                      node_id,executor_type,depends_on_json,progress_percent,progress_note,
-                     handoff_target_membership_id,handoff_note)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                     handoff_target_membership_id,handoff_note,support_note)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                     item["task_id"], item["workflow_id"], organization_id,
                     item["workflow_title"], item["title"], item["expected_result"],
                     item["assignee_membership_id"], item["state"], item["revision"],
@@ -715,6 +748,7 @@ class WorkflowLifecycleStore:
                     item["node_id"], item["executor_type"], item["depends_on_json"],
                     item["progress_percent"], item["progress_note"],
                     item["handoff_target_membership_id"], item["handoff_note"],
+                    item["support_note"],
                 ))
         return {
             "workflows": len(workflows),
@@ -901,7 +935,10 @@ class WorkflowLifecycleStore:
                 raise DuomitError("CONFLICT", "Only an accepted task can submit a result")
             task = self._transition(actor, row, state="submitted",
                                     event_type="workflow.task_result_submitted", now=now,
-                                    changes={"result_summary": result_summary},
+                                    changes={"result_summary": result_summary,
+                                             "handoff_target_membership_id": None,
+                                             "handoff_note": None,
+                                             "support_note": None},
                                     details={"result_summary": result_summary})
             self._rebuild_projections_locked(actor.organization_id)
             return task
@@ -970,6 +1007,115 @@ class WorkflowLifecycleStore:
             )
             self._rebuild_projections_locked(actor.organization_id)
             return task
+
+    def request_task_support(self, actor: WorkflowActor, *, task_id: str,
+                             expected_revision: int, reason: str) -> WorkflowTask:
+        """Assignee requests support/unblocking on an accepted Task without dropping ownership."""
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
+        identifier(task_id)
+        expected_revision = _revision(expected_revision)
+        reason = _text(reason, name="support reason", maximum=2000)
+        now = _timestamp(self._clock())
+        with self._transaction():
+            row = self._load_task(actor, task_id)
+            self._require_assignee(actor, row)
+            self._check_revision(row, expected_revision)
+            if row["state"] != "accepted":
+                raise DuomitError("CONFLICT", "Support can only be requested on an accepted task")
+            task = self._transition(
+                actor, row, state="accepted",
+                event_type="workflow.task_support_requested", now=now,
+                changes={"support_note": reason},
+                details={"reason": reason},
+            )
+            self._rebuild_projections_locked(actor.organization_id)
+            return task
+
+    def submit_task_artifact(self, actor: WorkflowActor, *, task_id: str,
+                             expected_revision: int, title: str,
+                             media_type: str, content: str) -> dict:
+        """Attach an immutable content-addressed Artifact to an accepted Workflow Task."""
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
+        identifier(task_id)
+        expected_revision = _revision(expected_revision)
+        title = _text(title, name="artifact title", maximum=160)
+        require(media_type in ARTIFACT_MEDIA_TYPES, "Unsupported artifact media type")
+        require(isinstance(content, str) and len(content.strip()) > 0,
+                "Artifact content cannot be empty")
+        encoded = content.encode("utf-8")
+        require(len(encoded) <= 65536, "Artifact exceeds size limit")
+        digest = hashlib.sha256(encoded).hexdigest()
+        artifact_id = uuid.uuid4().hex
+        now = _timestamp(self._clock())
+        with self._transaction():
+            row = self._load_task(actor, task_id)
+            self._require_assignee(actor, row)
+            self._check_revision(row, expected_revision)
+            if row["state"] != "accepted":
+                raise DuomitError("CONFLICT", "Artifacts can only be submitted on an accepted task")
+            self._db.execute("""INSERT INTO workflow_task_artifacts VALUES
+                (?,?,?,?,?,?,?,?,?,?,?)""", (
+                artifact_id, actor.organization_id, row["workflow_id"], task_id,
+                title, media_type, content, digest, len(encoded),
+                actor.membership_id, now,
+            ))
+            task = self._transition(
+                actor, row, state="accepted",
+                event_type="workflow.task_artifact_submitted", now=now,
+                details={"artifact_id": artifact_id, "title": title,
+                         "media_type": media_type, "content_sha256": digest,
+                         "byte_size": len(encoded)},
+            )
+            self._rebuild_projections_locked(actor.organization_id)
+        return {
+            "artifact": {
+                "artifact_id": artifact_id,
+                "workflow_id": row["workflow_id"],
+                "task_id": task_id,
+                "title": title,
+                "media_type": media_type,
+                "content_sha256": digest,
+                "byte_size": len(encoded),
+                "submitted_by_membership_id": actor.membership_id,
+                "created_at": now,
+            },
+            "workflow_task": task.to_public_dict(),
+        }
+
+    def list_task_artifacts(self, actor: WorkflowActor, *, task_id: str) -> list[dict]:
+        """List immutable Artifacts for a Task strictly within authorized visibility scope."""
+        require(isinstance(actor, WorkflowActor), "Invalid workflow actor")
+        identifier(task_id)
+        with self._lock:
+            row = self._db.execute("""SELECT t.*,w.unit_id AS unit_id
+                FROM workflow_tasks t JOIN workflow_instances w
+                ON w.workflow_id=t.workflow_id
+                WHERE t.organization_id=? AND t.task_id=?""",
+                (actor.organization_id, task_id)).fetchone()
+            if row is None:
+                raise DuomitError("NOT_FOUND", "Workflow task is not available")
+            allowed = (
+                actor.manages_unit(row["unit_id"])
+                or row["assignee_membership_id"] == actor.membership_id
+                or row["handoff_target_membership_id"] == actor.membership_id
+            )
+            if not allowed:
+                raise DuomitError("NOT_FOUND", "Workflow task is not available")
+            rows = self._db.execute("""SELECT * FROM workflow_task_artifacts
+                WHERE organization_id=? AND task_id=? ORDER BY created_at,artifact_id""",
+                (actor.organization_id, task_id)).fetchall()
+        return [{
+            "artifact_id": r["artifact_id"],
+            "workflow_id": r["workflow_id"],
+            "task_id": r["task_id"],
+            "title": r["title"],
+            "media_type": r["media_type"],
+            "content": r["content"],
+            "content_sha256": r["content_sha256"],
+            "byte_size": r["byte_size"],
+            "submitted_by_membership_id": r["submitted_by_membership_id"],
+            "created_at": r["created_at"],
+        } for r in rows]
 
     def request_task_handoff(self, actor: WorkflowActor, *, task_id: str,
                              expected_revision: int, target_membership_id: str,

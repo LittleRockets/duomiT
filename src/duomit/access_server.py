@@ -221,6 +221,36 @@ class AccessApplication:
                 note=data["note"],
             )
             return {"workflow_task": task.to_public_dict()}
+        if method == "POST" and path == "tasks/support":
+            context = self._workflow_command_context(access_token, csrf_token)
+            fields(data, {"task_id", "expected_revision", "reason"})
+            task = self.workflow_store.request_task_support(
+                self._workflow_actor(context),
+                task_id=data["task_id"],
+                expected_revision=data["expected_revision"],
+                reason=data["reason"],
+            )
+            return {"workflow_task": task.to_public_dict()}
+        if method == "POST" and path == "tasks/artifacts":
+            context = self._workflow_command_context(access_token, csrf_token)
+            fields(data, {"task_id", "expected_revision", "title", "media_type", "content"})
+            return self.workflow_store.submit_task_artifact(
+                self._workflow_actor(context),
+                task_id=data["task_id"],
+                expected_revision=data["expected_revision"],
+                title=data["title"],
+                media_type=data["media_type"],
+                content=data["content"],
+            )
+        if method == "GET" and path.startswith("tasks/artifacts/"):
+            require(self.workflow_store is not None, "Workflow service is unavailable")
+            context = self.store.authenticate(access_token)
+            task_id = path[len("tasks/artifacts/"):]
+            return {
+                "artifacts": self.workflow_store.list_task_artifacts(
+                    self._workflow_actor(context), task_id=task_id
+                )
+            }
         if method == "POST" and path == "tasks/handoff/request":
             context = self._workflow_command_context(access_token, csrf_token)
             fields(data, {"task_id", "expected_revision", "target_membership_id", "note"})

@@ -681,6 +681,47 @@ class AccessHttpTests(unittest.TestCase):
         }, lead)
         self.assertEqual((status, body["state"], body["cancelled_tasks"]), (200, "cancelled", 1))
 
+    def test_task_support_and_artifact_endpoints_enforce_visibility_over_http(self):
+        owner = self.login()
+        members = {}
+        for name in ("alice", "outsider"):
+            status, body = self.post("/api/admin/members", {
+                "login_name": f"{name}@example.com", "display_name": name.title(),
+                "password": f"{name.title()}-password-2026", "account_type": "member",
+            }, owner)
+            self.assertEqual(status, 200)
+            members[name] = body["member"]["membership_id"]
+        status, body = self.post("/api/workflows/start", {
+            "title": "材料交付", "objective": "提交可验证产物",
+            "first_task_title": "整理架构文档", "expected_result": "Markdown 架构文档",
+            "assignee_membership_id": members["alice"],
+        }, owner)
+        task = body["workflow_task"]
+        alice = self.login("alice@example.com", "Alice-password-2026")
+        outsider = self.login("outsider@example.com", "Outsider-password-2026")
+        self.post("/api/tasks/accept", {"task_id": task["task_id"], "expected_revision": 1}, alice)
+        status, body = self.post("/api/tasks/support", {
+            "task_id": task["task_id"], "expected_revision": 2,
+            "reason": "需要确认安全基线版本",
+        }, alice)
+        self.assertEqual((status, body["workflow_task"]["support_note"]),
+                         (200, "需要确认安全基线版本"))
+        status, body = self.post("/api/tasks/artifacts", {
+            "task_id": task["task_id"], "expected_revision": 3,
+            "title": "architecture.md", "media_type": "text/markdown",
+            "content": "# Architecture\nVerified.\n",
+        }, alice)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["artifact"]["content_sha256"])
+        status, _, raw = self.request(
+            "GET", f"/api/tasks/artifacts/{task['task_id']}", headers={"Cookie": owner[1]}
+        )
+        self.assertEqual((status, len(json.loads(raw)["artifacts"])), (200, 1))
+        status, _, _ = self.request(
+            "GET", f"/api/tasks/artifacts/{task['task_id']}", headers={"Cookie": outsider[1]}
+        )
+        self.assertEqual(status, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -550,6 +550,39 @@ class WorkflowLifecycleTests(unittest.TestCase):
         self.assertEqual((res["state"], res["cancelled_tasks"]), ("cancelled", 1))
         self.assertEqual(self.workflow.project_view(self.owner)["projects"][0]["state"], "completed")
 
+    def test_submit_task_artifact_and_request_support_enforce_visibility_and_rebuild(self):
+        second = self.second_member()
+        task = self.start()
+        self.workflow.accept_assignment(self.member, task_id=task.task_id, expected_revision=1)
+        supported = self.workflow.request_task_support(
+            self.member, task_id=task.task_id, expected_revision=2,
+            reason="需要客户方提供测试环境账号",
+        )
+        self.assertEqual((supported.state, supported.support_note),
+                         ("accepted", "需要客户方提供测试环境账号"))
+
+        attached = self.workflow.submit_task_artifact(
+            self.member, task_id=task.task_id, expected_revision=3,
+            title="交付检查清单.md", media_type="text/markdown",
+            content="# 交付清单\n- 验收项 1\n",
+        )
+        self.assertEqual(attached["workflow_task"]["revision"], 4)
+        self.assertEqual(len(attached["artifact"]["content_sha256"]), 64)
+        # Assignee and manager can read artifacts; unrelated member gets NOT_FOUND.
+        self.assertEqual(
+            len(self.workflow.list_task_artifacts(self.member, task_id=task.task_id)), 1
+        )
+        self.assertEqual(
+            len(self.workflow.list_task_artifacts(self.owner, task_id=task.task_id)), 1
+        )
+        self.assertCode("NOT_FOUND", self.workflow.list_task_artifacts,
+                        actor=second, task_id=task.task_id)
+        # Projection rebuild preserves support_note cleanly.
+        before = self.workflow.workbench(self.member)
+        self.workflow.rebuild_projections(self.owner)
+        self.assertEqual(self.workflow.workbench(self.member), before)
+        self.assertEqual(before["tasks"][0]["support_note"], "需要客户方提供测试环境账号")
+
 
 if __name__ == "__main__":
     unittest.main()
