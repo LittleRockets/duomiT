@@ -1,0 +1,60 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: duomit
+      POSTGRES_USER: duomit
+      POSTGRES_PASSWORD: ${DUOMIT_DB_PASSWORD:-replace-in-production}
+    volumes:
+      - duomit_pgdata:/var/lib/postgresql/data
+      - ./postgres/001_domain_schemas.sql:/docker-entrypoint-initdb.d/001_domain_schemas.sql:ro
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U duomit -d duomit"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  intelligence:
+    image: python:3.14-slim
+    working_dir: /app
+    command: ["python", "-m", "duomit.access_server", "--host", "0.0.0.0", "--port", "8780", "--database", "/data/duomit.sqlite3"]
+    environment:
+      PYTHONPATH: /app/src
+    volumes:
+      - ../src:/app/src:ro
+      - duomit_runtime:/data
+    networks:
+      - control
+      - data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  control-plane:
+    build:
+      context: ../services/control-plane
+    environment:
+      DUOMIT_UPSTREAM_URL: http://intelligence:8780
+      DUOMIT_LISTEN_ADDR: ":8080"
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - ingress
+      - control
+    depends_on:
+      - intelligence
+
+networks:
+  ingress:
+  control:
+    internal: true
+  data:
+    internal: true
+  sandbox:
+    internal: true
+
+volumes:
+  duomit_pgdata:
+  duomit_runtime:
