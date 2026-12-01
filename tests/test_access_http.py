@@ -722,6 +722,86 @@ class AccessHttpTests(unittest.TestCase):
         )
         self.assertEqual(status, 404)
 
+    def test_p4_federation_and_experience_lifecycle_endpoints_over_http(self):
+        owner = self.login()
+        status, body = self.post("/api/admin/members", {
+            "login_name": "alice@example.com", "display_name": "Alice",
+            "password": "Alice-password-2026", "account_type": "member",
+        }, owner)
+        alice_id = body["member"]["membership_id"]
+        status, body = self.post("/api/admin/members", {
+            "login_name": "idadmin@example.com", "display_name": "IdAdmin",
+            "password": "IdAdmin-password-2026", "account_type": "administrator",
+        }, owner)
+        self.assertEqual(status, 200)
+        alice = self.login("alice@example.com", "Alice-password-2026")
+        idadmin = self.login("idadmin@example.com", "IdAdmin-password-2026")
+
+        # Identity Admin and ordinary Member cannot access federation or experience governance.
+        for non_owner in (alice, idadmin):
+            st, _, _ = self.request("GET", "/api/federation", headers={"Cookie": non_owner[1]})
+            self.assertEqual(st, 403)
+            st, _, _ = self.request(
+                "GET", "/api/experiences/workflow", headers={"Cookie": non_owner[1]}
+            )
+            self.assertEqual(st, 403)
+
+        # Start workflow, accept, submit, and verify -> auto-mints workflow experience candidate!
+        _, wf_body = self.post("/api/workflows/start", {
+            "title": "经验沉淀验证", "objective": "验证验收驱动候选经验生成",
+            "first_task_title": "完成基准任务", "expected_result": "基准报告",
+            "assignee_membership_id": alice_id,
+        }, owner)
+        task = wf_body["workflow_task"]
+        self.post("/api/tasks/accept", {"task_id": task["task_id"], "expected_revision": 1}, alice)
+        self.post("/api/tasks/submit", {
+            "task_id": task["task_id"], "expected_revision": 2, "result_summary": "报告已完成",
+        }, alice)
+        status, verify_body = self.post("/api/workflows/tasks/verify", {
+            "task_id": task["task_id"], "expected_revision": 3, "decision": "approve",
+        }, owner)
+        self.assertEqual(status, 200)
+        exp_id = verify_body["experience_candidate_id"]
+        self.assertTrue(exp_id)
+
+        # Validate -> Activate -> Export .exp -> Mount (always quarantined)
+        status, body = self.post("/api/experiences/validate", {
+            "domain": "workflow", "experience_id": exp_id, "passed": True,
+        }, owner)
+        self.assertEqual((status, body["experience"]["state"]), (200, "validated"))
+        status, body = self.post("/api/experiences/activate", {
+            "domain": "workflow", "experience_id": exp_id,
+        }, owner)
+        self.assertEqual((status, body["experience"]["state"]), (200, "active"))
+
+        status, exp_out = self.post("/api/experiences/export", {
+            "domain": "workflow", "name": "wf-pack", "version": "1.0.0", "publisher": "org-one",
+        }, owner)
+        self.assertEqual((status, exp_out["package"]["format"]), (200, "duomit.exp/1"))
+        status, mount_out = self.post("/api/experiences/mount", {
+            "domain": "workflow", "package": exp_out["package"],
+        }, owner)
+        self.assertEqual(
+            (status, mount_out["mount_report"]["initial_state"]), (200, "quarantined")
+        )
+
+        # Execute a non-fixed capability plan (legally omitting Need) and inspect federation.
+        status, exec_body = self.post("/api/federation/execute", {
+            "workflow_id": "wf-fed-exec",
+            "stages": [
+                [{"step_id": "b1", "capability_id": "builder/assemble@1",
+                  "payload": {"goal": "快速构建"}}],
+                [{"step_id": "r1", "capability_id": "run/execute@1",
+                  "payload": {"goal": "快速构建"}}],
+            ],
+        }, owner)
+        self.assertEqual((status, exec_body["execution"]["state"]), (200, "completed"))
+        status, _, raw = self.request("GET", "/api/federation", headers={"Cookie": owner[1]})
+        fed_snapshot = json.loads(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual(fed_snapshot["enterprise_builder"]["object_kind"], "enterprise_builder")
+        self.assertEqual(len(fed_snapshot["contracts"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

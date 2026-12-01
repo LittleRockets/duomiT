@@ -718,6 +718,12 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 
 后续 P4 切片将继续把 P3 人工草案修改 Diff 与独立验收证据自动接入四域 `ExperiencePort`，并补充 Go/Python 跨语言契约夹具。
 
+同日继续完成 **P4 切片 2 与切片 3（P4 领域退出门禁收尾）**：
+
+- 新增 `src/duomit/experience_bridge.py`：把 P3 独立任务验收结果（`approve` 生成候选策略增量、`rework` 仅记录负向反馈不生成候选）与已实例化草案的人工修改 `edit_diff` 幂等回流到 `ExperiencePort`。
+- HTTP 层（`src/duomit/access_server.py`）接入完整联邦与经验生命周期 API：`GET /api/federation`、`POST /api/federation/execute`、`POST /api/experiences/sync-signals`、`GET /api/experiences/<domain>`、`POST /api/experiences/{validate,activate,quarantine,export,mount}`，严格限制仅组织所有者可治理，身份管理员与普通成员访问返回 `403 FORBIDDEN`。
+- 新增跨语言公开契约 `protos/duomit/capability/v1/capability.proto` 与 `src/duomit/capability_contracts.py`（含公开输入/输出契约校验、通用提供方一致性套件 `run_provider_conformance_suite` 以及第二套完全独立的兼容四域实现 `NeedDomainStrictV1` / `WorkflowDomainParallelV1` / `BuilderDomainModularV1` / `RunDomainAuditedV1`），通过自动化测试证明同一企业目标可由至少两套不同兼容模块组合完成，达成 **P4 领域退出门禁**（Go 权威服务物理进程化与前端可视化面板按整体节奏后续推进，内核现可进入 **P5 Run 与执行沙盒**）。
+
 ### 工作包
 
 - 为 Need、Workflow、Builder、Run 分别建立标识、状态、契约、事件、评测接口、经验候选和版本边界。

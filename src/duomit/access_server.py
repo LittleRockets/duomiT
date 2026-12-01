@@ -22,8 +22,22 @@ from .access_control import (
     ROLE_MEMBER,
     ROLE_ORGANIZATION_OWNER,
 )
+from .capability_domains import (
+    BuilderDomain,
+    CapabilityFederation,
+    CrossDomainCoordinator,
+    EnterpriseBuilderView,
+    NeedDomain,
+    RunDomain,
+    WorkflowDomain,
+)
 from .contracts import fields, strict_json
 from .errors import DuomitError, require
+from .experience_bridge import (
+    record_verified_workflow_outcome,
+    sync_draft_experience_signals,
+)
+from .experience_port import ExperiencePort, ReferenceExperienceStore
 from .workflow_governance import GovernanceActor, WorkflowGovernanceStore
 from .workflow_lifecycle import WorkflowActor, WorkflowLifecycleStore
 
@@ -35,10 +49,25 @@ _CSRF_COOKIE_NAME = "duomit_csrf"
 class AccessApplication:
     def __init__(self, store: OrganizationAccessStore,
                  workflow_store: WorkflowLifecycleStore | None = None,
-                 governance_store: WorkflowGovernanceStore | None = None):
+                 governance_store: WorkflowGovernanceStore | None = None,
+                 experience_store: ExperiencePort | None = None,
+                 federation: CapabilityFederation | None = None,
+                 coordinator: CrossDomainCoordinator | None = None):
         self.store = store
         self.workflow_store = workflow_store
         self.governance_store = governance_store
+        self.experience_store = experience_store
+        self.federation = federation
+        self.coordinator = coordinator
+        self.enterprise_builder = (
+            EnterpriseBuilderView(federation, experience_store)
+            if federation is not None and experience_store is not None else None
+        )
+
+    @staticmethod
+    def _require_owner(context) -> None:
+        if ROLE_ORGANIZATION_OWNER not in context.roles:
+            raise DuomitError("FORBIDDEN", "Organization ownership is required")
 
     def _actor_scope(self, context) -> dict:
         if self.governance_store is None:
@@ -287,7 +316,19 @@ class AccessApplication:
                 decision=data["decision"],
                 note=data.get("note"),
             )
-            return {"workflow_task": task.to_public_dict()}
+            payload = {"workflow_task": task.to_public_dict()}
+            if self.experience_store is not None:
+                outcome = record_verified_workflow_outcome(
+                    self.experience_store,
+                    organization_id=context.organization_id,
+                    workflow_id=task.workflow_id,
+                    task_id=task.task_id,
+                    decision=data["decision"],
+                    result_summary=task.result_summary,
+                    note=data.get("note"),
+                )
+                payload["experience_candidate_id"] = outcome["candidate_experience_id"]
+            return payload
         if method == "POST" and path == "workflows/tasks/reassign":
             context = self._workflow_command_context(access_token, csrf_token)
             fields(data, {"task_id", "expected_revision", "assignee_membership_id"})
@@ -543,6 +584,112 @@ class AccessApplication:
             fields(data, {"membership_id", "state"})
             self.store.set_membership_state(access_token, data["membership_id"], data["state"])
             return {"updated": True}
+        if method == "GET" and path == "federation":
+            require(self.federation is not None and self.enterprise_builder is not None,
+                    "Capability federation service is unavailable")
+            context = self.store.authenticate(access_token)
+            self._require_owner(context)
+            return {
+                "contracts": self.federation.list_contracts(),
+                "enterprise_builder": self.enterprise_builder.snapshot(context.organization_id),
+            }
+        if method == "POST" and path == "federation/execute":
+            require(self.coordinator is not None,
+                    "Capability federation service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"workflow_id", "stages"})
+            execution = self.coordinator.start(
+                organization_id=context.organization_id,
+                workflow_id=data["workflow_id"],
+                stages=data["stages"],
+            )
+            return {
+                "execution": {
+                    "execution_id": execution.execution_id,
+                    "workflow_id": execution.workflow_id,
+                    "state": execution.state,
+                    "pause_reason": execution.pause_reason,
+                    "missing_capability_id": execution.missing_capability_id,
+                    "completed_steps": execution.completed_steps,
+                    "outputs_by_step": execution.outputs_by_step,
+                }
+            }
+        if method == "POST" and path == "experiences/sync-signals":
+            require(self.experience_store is not None and self.governance_store is not None,
+                    "Experience service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, set())
+            signals = self.governance_store.list_experience_signals(
+                self._governance_actor(context)
+            )
+            return sync_draft_experience_signals(
+                self.experience_store,
+                organization_id=context.organization_id,
+                signals=signals,
+            )
+        if method == "GET" and path.startswith("experiences/"):
+            require(self.experience_store is not None, "Experience service is unavailable")
+            context = self.store.authenticate(access_token)
+            self._require_owner(context)
+            domain = path[len("experiences/"):]
+            return {
+                "domain": domain,
+                "experiences": self.experience_store.list_experiences(
+                    context.organization_id, domain
+                ),
+            }
+        if method == "POST" and path == "experiences/validate":
+            require(self.experience_store is not None, "Experience service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"domain", "experience_id", "passed"}, {"note"})
+            record = self.experience_store.validate_candidate(
+                context.organization_id, data["domain"], data["experience_id"],
+                passed=data["passed"], note=data.get("note", ""),
+            )
+            return {"experience": record.to_public_dict()}
+        if method == "POST" and path == "experiences/activate":
+            require(self.experience_store is not None, "Experience service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"domain", "experience_id"})
+            record = self.experience_store.activate_experience(
+                context.organization_id, data["domain"], data["experience_id"]
+            )
+            return {"experience": record.to_public_dict()}
+        if method == "POST" and path == "experiences/quarantine":
+            require(self.experience_store is not None, "Experience service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"domain", "experience_id", "reason"})
+            record = self.experience_store.quarantine_experience(
+                context.organization_id, data["domain"], data["experience_id"],
+                reason=data["reason"],
+            )
+            return {"experience": record.to_public_dict()}
+        if method == "POST" and path == "experiences/export":
+            require(self.experience_store is not None, "Experience service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"domain", "name", "version", "publisher"})
+            pkg = self.experience_store.export_package(
+                context.organization_id, data["domain"],
+                name=data["name"], version=data["version"], publisher=data["publisher"],
+            )
+            return {"package": pkg}
+        if method == "POST" and path == "experiences/mount":
+            require(self.experience_store is not None and self.federation is not None,
+                    "Experience service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"domain", "package"})
+            report = self.experience_store.mount_package(
+                context.organization_id, data["domain"], data["package"],
+                registered_capabilities=self.federation.registered_capabilities(),
+            )
+            return {"mount_report": report}
         if method == "POST" and path == "logout":
             self.store.validate_csrf(access_token, csrf_token)
             self.store.logout(access_token)
@@ -567,7 +714,24 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
         membership_resolver=store.is_active_membership,
         membership_projector=store.membership_reference,
     )
-    application = AccessApplication(store, workflow_store, governance_store)
+    experience_store = ReferenceExperienceStore(database)
+    federation = CapabilityFederation()
+    for provider in (
+        NeedDomain(experience_port=experience_store),
+        WorkflowDomain(experience_port=experience_store),
+        BuilderDomain(experience_port=experience_store),
+        RunDomain(experience_port=experience_store),
+    ):
+        federation.register(provider)
+    coordinator = CrossDomainCoordinator(
+        federation, enterprise_experience=experience_store
+    )
+    application = AccessApplication(
+        store, workflow_store, governance_store,
+        experience_store=experience_store,
+        federation=federation,
+        coordinator=coordinator,
+    )
     page = _read_page()
 
     class Handler(BaseHTTPRequestHandler):
@@ -659,6 +823,7 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
                 "BOOTSTRAP_CLOSED": 409,
                 "INVITATION_INVALID": 400,
                 "INVALID_ASSIGNMENT": 422,
+                "INTEGRITY_ERROR": 422,
                 "REAUTHENTICATION_REQUIRED": 401,
                 "DEPENDENCY_UNAVAILABLE": 503,
             }
@@ -736,12 +901,15 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
             original_close()
         finally:
             try:
-                governance_store.close()
+                experience_store.close()
             finally:
                 try:
-                    workflow_store.close()
+                    governance_store.close()
                 finally:
-                    store.close()
+                    try:
+                        workflow_store.close()
+                    finally:
+                        store.close()
 
     server.server_close = close
     return server
