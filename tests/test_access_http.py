@@ -802,6 +802,70 @@ class AccessHttpTests(unittest.TestCase):
         self.assertEqual(fed_snapshot["enterprise_builder"]["object_kind"], "enterprise_builder")
         self.assertEqual(len(fed_snapshot["contracts"]), 4)
 
+    def test_p5_execution_grant_sandbox_reconcile_and_negative_policies_over_http(self):
+        owner = self.login()
+        _, mem_body = self.post("/api/admin/members", {
+            "login_name": "alice@example.com", "display_name": "Alice",
+            "password": "Alice-password-2026", "account_type": "member",
+        }, owner)
+        alice_id = mem_body["member"]["membership_id"]
+        alice = self.login("alice@example.com", "Alice-password-2026")
+
+        # Ordinary member cannot issue execution grants.
+        status, _ = self.post("/api/runs/grants", {
+            "workflow_id": "wf-1", "task_id": "t-1",
+            "subject_membership_id": alice_id, "idempotency_key": "idem-unauth",
+        }, alice)
+        self.assertEqual(status, 403)
+
+        # Credential injection attempt is blocked with 403.
+        status, body = self.post("/api/runs/grants", {
+            "workflow_id": "wf-1", "task_id": "t-1",
+            "subject_membership_id": alice_id, "idempotency_key": "idem-bad",
+            "allowed_secret_names": ["duomit_access"],
+        }, owner)
+        self.assertEqual((status, body["code"]), (403, "FORBIDDEN_CREDENTIAL_INJECTION"))
+
+        # Issue valid grant and run in isolated_dir sandbox adapter with output artifact.
+        status, g_body = self.post("/api/runs/grants", {
+            "workflow_id": "wf-p5", "task_id": "t-p5",
+            "subject_membership_id": alice_id, "idempotency_key": "idem-p5-ok",
+            "allowed_artifact_ids": ["art-1"], "allowed_tools": ["verify"],
+        }, owner)
+        self.assertEqual(status, 200)
+        grant_id = g_body["grant"]["grant_id"]
+        status, exec_body = self.post("/api/runs/execute", {
+            "grant_id": grant_id, "adapter": "isolated_dir",
+            "artifact_reads": ["art-1"], "tool_calls": ["verify"],
+            "artifacts": {"art-1": "hello"}, "output_files": {"out.txt": "verified"},
+        }, owner)
+        self.assertEqual((status, exec_body["receipt"]["status"]), (200, "succeeded"))
+        self.assertTrue(exec_body["receipt"]["temp_cleaned"])
+
+        # Inspect receipts & audit trail.
+        status, _, raw = self.request(
+            "GET", f"/api/runs/receipts/{grant_id}", headers={"Cookie": owner[1]}
+        )
+        self.assertEqual((status, len(json.loads(raw)["receipts"])), (200, 1))
+
+        # Receipt-lost side effect enters reconciliation_required and can be reconciled.
+        _, g2_body = self.post("/api/runs/grants", {
+            "workflow_id": "wf-p5", "task_id": "t-p5-se",
+            "subject_membership_id": alice_id, "idempotency_key": "idem-p5-lost",
+            "max_side_effects": 1,
+        }, owner)
+        g2_id = g2_body["grant"]["grant_id"]
+        status, r2 = self.post("/api/runs/execute", {
+            "grant_id": g2_id, "adapter": "simulated",
+            "side_effects": [{"effect_key": "notify", "target": "webhook", "action": "post"}],
+            "simulated_receipt_lost": True,
+        }, owner)
+        self.assertEqual((status, r2["receipt"]["status"]), (200, "reconciliation_required"))
+        status, rec = self.post("/api/runs/reconcile", {
+            "grant_id": g2_id, "external_committed": True, "note": "Webhook confirmed",
+        }, owner)
+        self.assertEqual((status, rec["grant"]["state"]), (200, "completed"))
+
 
 if __name__ == "__main__":
     unittest.main()

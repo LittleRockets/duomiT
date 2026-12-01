@@ -33,6 +33,12 @@ from .capability_domains import (
 )
 from .contracts import fields, strict_json
 from .errors import DuomitError, require
+from .execution_sandbox import (
+    ExecutionGrantStore,
+    IsolatedDirectorySandboxAdapter,
+    SandboxExecutionPlan,
+    SimulatedSandboxAdapter,
+)
 from .experience_bridge import (
     record_verified_workflow_outcome,
     sync_draft_experience_signals,
@@ -52,13 +58,20 @@ class AccessApplication:
                  governance_store: WorkflowGovernanceStore | None = None,
                  experience_store: ExperiencePort | None = None,
                  federation: CapabilityFederation | None = None,
-                 coordinator: CrossDomainCoordinator | None = None):
+                 coordinator: CrossDomainCoordinator | None = None,
+                 grant_store: ExecutionGrantStore | None = None,
+                 sandbox_adapters: dict | None = None):
         self.store = store
         self.workflow_store = workflow_store
         self.governance_store = governance_store
         self.experience_store = experience_store
         self.federation = federation
         self.coordinator = coordinator
+        self.grant_store = grant_store
+        self.sandbox_adapters = sandbox_adapters or {
+            "simulated": SimulatedSandboxAdapter(),
+            "isolated_dir": IsolatedDirectorySandboxAdapter(),
+        }
         self.enterprise_builder = (
             EnterpriseBuilderView(federation, experience_store)
             if federation is not None and experience_store is not None else None
@@ -690,6 +703,82 @@ class AccessApplication:
                 registered_capabilities=self.federation.registered_capabilities(),
             )
             return {"mount_report": report}
+        if method == "POST" and path == "runs/grants":
+            require(self.grant_store is not None, "Execution grant service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"workflow_id", "task_id", "subject_membership_id", "idempotency_key"},
+                   {"allowed_artifact_ids", "allowed_network_hosts", "allowed_tools",
+                    "allowed_secret_names", "max_side_effects", "max_duration_seconds",
+                    "max_output_bytes", "valid_seconds"})
+            grant = self.grant_store.issue_grant(
+                organization_id=context.organization_id,
+                workflow_id=data["workflow_id"],
+                task_id=data["task_id"],
+                issued_by_membership_id=context.membership_id,
+                subject_membership_id=data["subject_membership_id"],
+                idempotency_key=data["idempotency_key"],
+                allowed_artifact_ids=tuple(data.get("allowed_artifact_ids", ())),
+                allowed_network_hosts=tuple(data.get("allowed_network_hosts", ())),
+                allowed_tools=tuple(data.get("allowed_tools", ())),
+                allowed_secret_names=tuple(data.get("allowed_secret_names", ())),
+                max_side_effects=data.get("max_side_effects", 1),
+                max_duration_seconds=data.get("max_duration_seconds", 60),
+                max_output_bytes=data.get("max_output_bytes", 65536),
+                valid_seconds=data.get("valid_seconds", 300),
+            )
+            return {"grant": grant.to_public_dict()}
+        if method == "POST" and path == "runs/grants/revoke":
+            require(self.grant_store is not None, "Execution grant service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"grant_id", "reason"})
+            grant = self.grant_store.revoke_grant(
+                context.organization_id, data["grant_id"], reason=data["reason"]
+            )
+            return {"grant": grant.to_public_dict()}
+        if method == "POST" and path == "runs/execute":
+            require(self.grant_store is not None, "Execution grant service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"grant_id"},
+                   {"adapter", "artifact_reads", "network_requests", "tool_calls",
+                    "secret_requests", "side_effects", "output_files", "artifacts",
+                    "simulated_duration_seconds", "simulated_receipt_lost"})
+            adapter_key = data.get("adapter", "simulated")
+            require(adapter_key in self.sandbox_adapters, "Unknown sandbox adapter")
+            plan = SandboxExecutionPlan(
+                artifact_reads=tuple(data.get("artifact_reads", ())),
+                network_requests=tuple(data.get("network_requests", ())),
+                tool_calls=tuple(data.get("tool_calls", ())),
+                secret_requests=tuple(data.get("secret_requests", ())),
+                side_effects=tuple(data.get("side_effects", ())),
+                output_files=data.get("output_files"),
+                simulated_duration_seconds=data.get("simulated_duration_seconds", 1),
+                simulated_receipt_lost=bool(data.get("simulated_receipt_lost", False)),
+            )
+            receipt = self.grant_store.execute_grant(
+                context.organization_id, data["grant_id"], plan,
+                adapter=self.sandbox_adapters[adapter_key],
+                artifacts=data.get("artifacts") or {},
+            )
+            return {"receipt": receipt.to_public_dict()}
+        if method == "POST" and path == "runs/reconcile":
+            require(self.grant_store is not None, "Execution grant service is unavailable")
+            context = self.store.validate_csrf(access_token, csrf_token)
+            self._require_owner(context)
+            fields(data, {"grant_id", "external_committed", "note"})
+            grant = self.grant_store.reconcile_grant(
+                context.organization_id, data["grant_id"],
+                external_committed=data["external_committed"], note=data["note"],
+            )
+            return {"grant": grant.to_public_dict()}
+        if method == "GET" and path.startswith("runs/receipts/"):
+            require(self.grant_store is not None, "Execution grant service is unavailable")
+            context = self.store.authenticate(access_token)
+            self._require_owner(context)
+            grant_id = path[len("runs/receipts/"):]
+            return self.grant_store.get_receipts_and_audit(context.organization_id, grant_id)
         if method == "POST" and path == "logout":
             self.store.validate_csrf(access_token, csrf_token)
             self.store.logout(access_token)
@@ -715,6 +804,9 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
         membership_projector=store.membership_reference,
     )
     experience_store = ReferenceExperienceStore(database)
+    grant_store = ExecutionGrantStore(
+        database, membership_resolver=store.is_active_membership
+    )
     federation = CapabilityFederation()
     for provider in (
         NeedDomain(experience_port=experience_store),
@@ -731,6 +823,7 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
         experience_store=experience_store,
         federation=federation,
         coordinator=coordinator,
+        grant_store=grant_store,
     )
     page = _read_page()
 
@@ -824,6 +917,9 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
                 "INVITATION_INVALID": 400,
                 "INVALID_ASSIGNMENT": 422,
                 "INTEGRITY_ERROR": 422,
+                "FORBIDDEN_CREDENTIAL_INJECTION": 403,
+                "SANDBOX_POLICY_VIOLATION": 403,
+                "GRANT_INVALID": 409,
                 "REAUTHENTICATION_REQUIRED": 401,
                 "DEPENDENCY_UNAVAILABLE": 503,
             }
@@ -900,16 +996,12 @@ def create_access_server(database: str | Path, *, host: str = "127.0.0.1", port:
         try:
             original_close()
         finally:
-            try:
-                experience_store.close()
-            finally:
+            for resource in (grant_store, experience_store, governance_store,
+                             workflow_store, store):
                 try:
-                    governance_store.close()
-                finally:
-                    try:
-                        workflow_store.close()
-                    finally:
-                        store.close()
+                    resource.close()
+                except Exception:
+                    pass
 
     server.server_close = close
     return server

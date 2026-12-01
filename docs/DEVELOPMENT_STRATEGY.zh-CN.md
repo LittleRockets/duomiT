@@ -762,6 +762,16 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 
 把模拟执行升级为由组织政策批准、Run 签发最小 Execution Grant、沙盒受控执行和副作用可核对的真实运行。
 
+### 当前实现进度
+
+2026 年 12 月 1 日完成 **P5 参考内核与双沙盒适配器切片**（`src/duomit/execution_sandbox.py`、`tests/test_execution_sandbox.py`）：
+
+- 建立最小权限 `ExecutionGrant` 契约（有效期、即时撤销、Artifact 显式只读白名单、网络默认拒绝与目标白名单、工具/短期密钥白名单、副作用预算与时长限制、外部副作用 `idempotency_key`），在契约层严禁注入 `duomit_access`、`access_token`、`csrf_token` 等会话或完整 Membership 凭据。
+- 实现 `SimulatedSandboxAdapter`（确定性模拟沙盒）与 `IsolatedDirectorySandboxAdapter`（临时目录只读输入 `0444`、路径逃逸拦截、退出自动清理且保留不可变 `ExecutionReceipt` 与产物 SHA-256 摘要）两个可替换适配器，并通过统一的 `run_sandbox_adapter_conformance` 契约一致性测试。
+- 实现 `ExecutionGrantStore` 权威账本：执行前实时复核主体 Membership 活性（成员被暂停/撤销后未开始 Grant 立即失效）；外部副作用回执丢失时进入 `reconciliation_required` 并阻断盲目重试，经 `reconcile_grant` 对账后自动幂等去重；同步实现 `SandboxRunDomain`（`run/execute@1`）与 HTTP API（`POST /api/runs/grants`、`/grants/revoke`、`/execute`、`/reconcile`、`GET /api/runs/receipts/<grant_id>`）。
+
+后续生产化工作仍包含 Rust `sandboxd` 进程代理与 OCI / gVisor 容器运行时适配器（复用同一 `SandboxAdapter` 契约与安全负例测试）。
+
 ### 工作包
 
 - Execution Grant 契约、有效期、撤销、预算、网络、Artifact、工具、密钥和副作用范围。
