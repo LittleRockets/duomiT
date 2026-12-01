@@ -866,6 +866,62 @@ class AccessHttpTests(unittest.TestCase):
         }, owner)
         self.assertEqual((status, rec["grant"]["state"]), (200, "completed"))
 
+    def test_r1_tools_task_execution_and_downstream_procurement_handoff_over_http(self):
+        owner = self.login()
+        members = {}
+        for name in ("designer", "buyer"):
+            _, body = self.post("/api/admin/members", {
+                "login_name": f"{name}@example.com", "display_name": name.title(),
+                "password": f"{name.title()}-password-2026", "account_type": "member",
+            }, owner)
+            members[name] = body["member"]["membership_id"]
+        owner_id = owner[0]["session"]["membership_id"]
+        _, u_design = self.post("/api/governance/units", {
+            "name": "设计部", "lead_membership_id": owner_id,
+            "member_membership_ids": [members["designer"]],
+        }, owner)
+        _, u_proc = self.post("/api/governance/units", {
+            "name": "采购部", "lead_membership_id": owner_id,
+            "member_membership_ids": [members["buyer"]],
+        }, owner)
+
+        designer = self.login("designer@example.com", "Designer-password-2026")
+        buyer = self.login("buyer@example.com", "Buyer-password-2026")
+        status, _, raw = self.request("GET", "/api/tools", headers={"Cookie": designer[1]})
+        self.assertEqual(status, 200)
+        self.assertTrue(any(t["tool_id"] == "mcp/cad_solidworks@1" for t in json.loads(raw)["tools"]))
+
+        _, wf = self.post("/api/workflows/start", {
+            "title": "设计一个手柄", "objective": "完成手柄设计与出图",
+            "first_task_title": "手柄调研建模出图", "expected_result": "图纸与BOM",
+            "assignee_membership_id": members["designer"], "unit_id": u_design["unit"]["unit_id"],
+        }, owner)
+        task = wf["workflow_task"]
+        status, exec_body = self.post("/api/tasks/execute", {
+            "task_id": task["task_id"], "expected_revision": 1,
+            "goal": "设计一个手柄", "constraints": ["人体工学握持", "成本<=80元"],
+            "tool_ids": ["skill/market_research@1", "mcp/cad_solidworks@1", "skill/doc_packager@1"],
+        }, designer)
+        self.assertEqual((status, exec_body["status"], len(exec_body["artifacts"])), (200, "submitted", 4))
+
+        status, verified = self.post("/api/workflows/tasks/verify", {
+            "task_id": task["task_id"],
+            "expected_revision": exec_body["workflow_task"]["revision"],
+            "decision": "approve", "note": "验收通过，流转采购",
+            "downstream_handoff": {
+                "unit_id": u_proc["unit"]["unit_id"],
+                "title": "手柄厂家打样定制",
+                "objective": "根据已验收图纸对接厂家定制",
+                "first_task_title": "发起厂家打样询价",
+                "expected_result": "报价单",
+                "assignee_membership_id": members["buyer"],
+            },
+        }, owner)
+        self.assertEqual((status, verified["workflow_task"]["state"]), (200, "completed"))
+        self.assertIsNotNone(verified["downstream_workflow_task"])
+        status, _, raw = self.request("GET", "/api/workbench", headers={"Cookie": buyer[1]})
+        self.assertEqual((status, json.loads(raw)["summary"]["pending_decisions"]), (200, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

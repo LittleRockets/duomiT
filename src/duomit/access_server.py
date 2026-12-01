@@ -34,6 +34,7 @@ from .capability_domains import (
 from .contracts import fields, strict_json
 from .errors import DuomitError, require
 from .execution_sandbox import (
+    DockerSandboxAdapter,
     ExecutionGrantStore,
     IsolatedDirectorySandboxAdapter,
     SandboxExecutionPlan,
@@ -44,8 +45,13 @@ from .experience_bridge import (
     sync_draft_experience_signals,
 )
 from .experience_port import ExperiencePort, ReferenceExperienceStore
+from .tool_catalog import ToolCatalog, create_default_tool_catalog
 from .workflow_governance import GovernanceActor, WorkflowGovernanceStore
 from .workflow_lifecycle import WorkflowActor, WorkflowLifecycleStore
+from .workflow_orchestrator import (
+    execute_task_with_capabilities,
+    verify_and_handoff_downstream,
+)
 
 
 _COOKIE_NAME = "duomit_access"
@@ -60,7 +66,8 @@ class AccessApplication:
                  federation: CapabilityFederation | None = None,
                  coordinator: CrossDomainCoordinator | None = None,
                  grant_store: ExecutionGrantStore | None = None,
-                 sandbox_adapters: dict | None = None):
+                 sandbox_adapters: dict | None = None,
+                 tool_catalog: ToolCatalog | None = None):
         self.store = store
         self.workflow_store = workflow_store
         self.governance_store = governance_store
@@ -68,9 +75,11 @@ class AccessApplication:
         self.federation = federation
         self.coordinator = coordinator
         self.grant_store = grant_store
+        self.tool_catalog = tool_catalog or create_default_tool_catalog()
         self.sandbox_adapters = sandbox_adapters or {
             "simulated": SimulatedSandboxAdapter(),
             "isolated_dir": IsolatedDirectorySandboxAdapter(),
+            "docker": DockerSandboxAdapter(),
         }
         self.enterprise_builder = (
             EnterpriseBuilderView(federation, experience_store)
@@ -319,9 +328,47 @@ class AccessApplication:
             require(self.workflow_store is not None, "Workflow service is unavailable")
             context = self.store.authenticate(access_token)
             return self.workflow_store.workflow_overview(self._workflow_actor(context))
+        if method == "GET" and path == "tools":
+            self.store.authenticate(access_token)
+            return {"tools": self.tool_catalog.list_tools()}
+        if method == "POST" and path == "tasks/execute":
+            context = self._workflow_command_context(access_token, csrf_token)
+            require(self.grant_store is not None and self.experience_store is not None,
+                    "Execution capability services are unavailable")
+            fields(data, {"task_id", "expected_revision", "goal", "constraints", "tool_ids"},
+                   {"adapter", "input_artifacts"})
+            adapter_key = data.get("adapter", "isolated_dir")
+            require(adapter_key in self.sandbox_adapters, "Unknown sandbox adapter")
+            return execute_task_with_capabilities(
+                workflow_store=self.workflow_store,
+                grant_store=self.grant_store,
+                tool_catalog=self.tool_catalog,
+                sandbox_adapter=self.sandbox_adapters[adapter_key],
+                experience_port=self.experience_store,
+                issuer_membership_id=context.membership_id,
+                actor=self._workflow_actor(context),
+                task_id=data["task_id"],
+                expected_revision=data["expected_revision"],
+                goal=data["goal"],
+                constraints=data["constraints"],
+                tool_ids=data["tool_ids"],
+                input_artifacts=data.get("input_artifacts"),
+            )
         if method == "POST" and path == "workflows/tasks/verify":
             context = self._workflow_command_context(access_token, csrf_token)
-            fields(data, {"task_id", "expected_revision", "decision"}, {"note"})
+            fields(data, {"task_id", "expected_revision", "decision"},
+                   {"note", "downstream_handoff"})
+            if self.experience_store is not None:
+                return verify_and_handoff_downstream(
+                    workflow_store=self.workflow_store,
+                    experience_port=self.experience_store,
+                    verifier_actor=self._workflow_actor(context),
+                    task_id=data["task_id"],
+                    expected_revision=data["expected_revision"],
+                    decision=data["decision"],
+                    note=data.get("note"),
+                    downstream_handoff=data.get("downstream_handoff"),
+                )
             task = self.workflow_store.verify_task_result(
                 self._workflow_actor(context),
                 task_id=data["task_id"],
@@ -329,19 +376,7 @@ class AccessApplication:
                 decision=data["decision"],
                 note=data.get("note"),
             )
-            payload = {"workflow_task": task.to_public_dict()}
-            if self.experience_store is not None:
-                outcome = record_verified_workflow_outcome(
-                    self.experience_store,
-                    organization_id=context.organization_id,
-                    workflow_id=task.workflow_id,
-                    task_id=task.task_id,
-                    decision=data["decision"],
-                    result_summary=task.result_summary,
-                    note=data.get("note"),
-                )
-                payload["experience_candidate_id"] = outcome["candidate_experience_id"]
-            return payload
+            return {"workflow_task": task.to_public_dict()}
         if method == "POST" and path == "workflows/tasks/reassign":
             context = self._workflow_command_context(access_token, csrf_token)
             fields(data, {"task_id", "expected_revision", "assignee_membership_id"})
