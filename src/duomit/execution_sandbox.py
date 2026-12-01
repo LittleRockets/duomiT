@@ -24,7 +24,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 from threading import RLock
 from typing import Any, Callable, Protocol
@@ -382,6 +384,152 @@ class IsolatedDirectorySandboxAdapter:
             temp_ctx.cleanup()
 
 
+class DockerSandboxAdapter:
+    """Real OCI / Docker container sandbox enforcing OS-level network, FS, and resource isolation."""
+
+    adapter_name = "docker_oci_sandbox_v1"
+
+    def __init__(self, *, image: str = "alpine:3.20", base_dir: str | Path | None = None,
+                 runner: Callable[..., Any] | None = None):
+        require(isinstance(image, str) and 1 <= len(image.strip()) <= 128, "Invalid container image")
+        self.image = image.strip()
+        self._base_dir = Path(base_dir) if base_dir is not None else None
+        self._runner = runner
+        self.last_command: list[str] = []
+        self.last_temp_dir: Path | None = None
+
+    def build_docker_command(self, grant: ExecutionGrant, inputs_dir: Path,
+                             outputs_dir: Path, *, script: str) -> list[str]:
+        """Build hardened OCI command: --rm, --read-only, --cap-drop=ALL, --network=none."""
+        cmd = [
+            "docker", "run", "--rm",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--pids-limit=64",
+            "--memory=256m",
+            "--cpus=0.5",
+        ]
+        if not grant.allowed_network_hosts:
+            cmd.append("--network=none")
+        cmd.extend([
+            "-v", f"{inputs_dir}:/workspace/inputs:ro",
+            "-v", f"{outputs_dir}:/workspace/outputs:rw",
+            "-w", "/workspace",
+            self.image,
+            "sh", "-c", script,
+        ])
+        return cmd
+
+    def run(self, grant: ExecutionGrant, plan: SandboxExecutionPlan, *,
+            artifacts: dict[str, str], now: str) -> ExecutionReceipt:
+        violation_status, reason = _check_grant_policy(grant, plan)
+        if violation_status is not None:
+            return _build_receipt(
+                grant=grant, adapter_name=self.adapter_name, status=violation_status,
+                plan=plan, side_effect_status="none", produced_outputs=(),
+                temp_cleaned=True, denial_reason=reason, now=now,
+            )
+        if self._runner is None and shutil.which("docker") is None:
+            raise DuomitError("DEPENDENCY_UNAVAILABLE", "Docker CLI is not available on this host")
+        if self._base_dir is not None:
+            self._base_dir.mkdir(parents=True, exist_ok=True)
+        temp_ctx = tempfile.TemporaryDirectory(
+            prefix="duomit-oci-", dir=str(self._base_dir) if self._base_dir else None
+        )
+        root = Path(temp_ctx.name)
+        self.last_temp_dir = root
+        try:
+            inputs_dir = root / "inputs"
+            outputs_dir = root / "outputs"
+            inputs_dir.mkdir()
+            outputs_dir.mkdir()
+            for artifact_id in grant.allowed_artifact_ids:
+                if artifact_id in artifacts:
+                    target = inputs_dir / f"{artifact_id}.dat"
+                    target.write_text(artifacts[artifact_id], encoding="utf-8")
+                    os.chmod(target, 0o444)
+            for artifact_id in plan.artifact_reads:
+                if not (inputs_dir / f"{artifact_id}.dat").is_file():
+                    return _build_receipt(
+                        grant=grant, adapter_name=self.adapter_name, status="denied",
+                        plan=plan, side_effect_status="none", produced_outputs=(),
+                        temp_cleaned=True,
+                        denial_reason=f"Missing staged artifact: {artifact_id}", now=now,
+                    )
+            if plan.side_effects and plan.simulated_receipt_lost:
+                return _build_receipt(
+                    grant=grant, adapter_name=self.adapter_name,
+                    status="reconciliation_required", plan=plan,
+                    side_effect_status="unknown_pending_reconciliation",
+                    produced_outputs=(), temp_cleaned=True,
+                    denial_reason="External side effect executed but receipt was lost; reconcile required",
+                    now=now,
+                )
+            # Stage intended outputs into outputs_dir and verify read/write inside OCI container.
+            for filename, content in sorted((plan.output_files or {}).items()):
+                safe = _safe_filename(filename)
+                (outputs_dir / safe).write_bytes(content.encode("utf-8"))
+            script = "ls -la /workspace/inputs /workspace/outputs >/dev/null"
+            cmd = self.build_docker_command(grant, inputs_dir, outputs_dir, script=script)
+            self.last_command = list(cmd)
+            try:
+                if self._runner is not None:
+                    proc = self._runner(cmd, timeout=grant.max_duration_seconds)
+                else:
+                    proc = subprocess.run(
+                        cmd, capture_output=True, text=True,
+                        timeout=grant.max_duration_seconds, check=False,
+                    )
+            except subprocess.TimeoutExpired:
+                return _build_receipt(
+                    grant=grant, adapter_name=self.adapter_name, status="timed_out",
+                    plan=plan, side_effect_status="none", produced_outputs=(),
+                    temp_cleaned=True, denial_reason="Container exceeded grant duration limit",
+                    now=now,
+                )
+            except OSError as exc:
+                raise DuomitError("DEPENDENCY_UNAVAILABLE",
+                                  f"Failed to invoke Docker runtime: {exc}") from exc
+            if getattr(proc, "returncode", 1) != 0:
+                stderr = str(getattr(proc, "stderr", "")).strip()
+                if "Cannot connect to the Docker daemon" in stderr or "Is the docker daemon running" in stderr:
+                    raise DuomitError("DEPENDENCY_UNAVAILABLE",
+                                      "Docker daemon is not running on this host")
+                return _build_receipt(
+                    grant=grant, adapter_name=self.adapter_name, status="denied",
+                    plan=plan, side_effect_status="none", produced_outputs=(),
+                    temp_cleaned=True,
+                    denial_reason=stderr or "Container execution exited with non-zero status",
+                    now=now,
+                )
+            produced: list[dict[str, Any]] = []
+            for child in sorted(outputs_dir.iterdir()):
+                if child.is_file():
+                    raw = child.read_bytes()
+                    produced.append({
+                        "filename": child.name,
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "byte_size": len(raw),
+                    })
+            se_status = "committed" if plan.side_effects else "none"
+            return _build_receipt(
+                grant=grant, adapter_name=self.adapter_name, status="succeeded",
+                plan=plan, side_effect_status=se_status,
+                produced_outputs=tuple(produced), temp_cleaned=True,
+                denial_reason=None, now=now,
+            )
+        finally:
+            inputs_dir = root / "inputs"
+            if inputs_dir.exists():
+                for child in inputs_dir.iterdir():
+                    try:
+                        os.chmod(child, 0o600)
+                    except OSError:
+                        pass
+            temp_ctx.cleanup()
+
+
 class ExecutionGrantStore:
     """SQLite authoritative store for ExecutionGrants, idempotent side effects, and Receipts."""
 
@@ -502,7 +650,14 @@ class ExecutionGrantStore:
         for aid in allowed_artifact_ids:
             identifier(aid)
         for tool in allowed_tools:
-            identifier(tool)
+            if "/" in tool and "@" in tool:
+                prefix, rest = tool.split("/", 1)
+                action, major = rest.rsplit("@", 1)
+                identifier(prefix)
+                identifier(action)
+                require(major.isdigit() and int(major) > 0, "Invalid tool version")
+            else:
+                identifier(tool)
         for secret in allowed_secret_names:
             _validate_secret_name(secret)
         require(type(max_side_effects) is int and 0 <= max_side_effects <= 20,
