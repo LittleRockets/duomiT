@@ -1,0 +1,71 @@
+syntax = "proto3";
+
+package duomit.capability.v1;
+
+option go_package = "github.com/LittleRockets/duomiT/gen/go/duomit/capability/v1;capabilityv1";
+
+// Language-neutral capability contract encapsulating Go Workflow/Run authority
+// units and Python Need/Builder intelligence units (ADR-0001 & ADR-0002).
+
+message CapabilityDescriptor {
+  string domain = 1;           // "need" | "workflow" | "builder" | "run"
+  string capability_id = 2;    // "<domain>/<action>@<major>", e.g. "builder/assemble@1"
+  string provider_id = 3;
+  string version = 4;
+  string description = 5;
+  bool requires_approval = 6;
+}
+
+message InvokeCapabilityRequest {
+  string organization_id = 1;
+  string workflow_id = 2;
+  string step_id = 3;
+  string capability_id = 4;
+  uint32 attempt = 5;
+  string parent_run_id = 6;
+  string payload_json = 7;
+}
+
+message CapabilityEvidence {
+  string evidence_id = 1;
+  string domain = 2;
+  string provider_id = 3;
+  string capability_id = 4;
+  string workflow_id = 5;
+  string step_id = 6;
+  uint32 attempt = 7;
+  string status = 8;
+  string output_digest = 9;
+  string occurred_at = 10;
+}
+
+message InvokeCapabilityResponse {
+  string domain = 1;
+  string capability_id = 2;
+  string provider_id = 3;
+  string status = 4;           // "succeeded" | "needs_clarification" | "failed"
+  string output_json = 5;
+  CapabilityEvidence evidence = 6;
+  string experience_candidate_id = 7;
+  bool needs_reentry = 8;
+  string reentry_capability_id = 9;
+}
+
+message EvaluateDomainRequest {
+  string organization_id = 1;
+  repeated string fixture_payloads_json = 2;
+}
+
+message EvaluateDomainResponse {
+  string domain = 1;
+  string provider_id = 2;
+  uint32 total = 3;
+  uint32 passed = 4;
+  double pass_rate = 5;
+}
+
+service CapabilityUnitService {
+  rpc Describe(CapabilityDescriptor) returns (CapabilityDescriptor);
+  rpc Invoke(InvokeCapabilityRequest) returns (InvokeCapabilityResponse);
+  rpc Evaluate(EvaluateDomainRequest) returns (EvaluateDomainResponse);
+}
