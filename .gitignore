@@ -21,3 +21,8 @@ __pycache__/
 *.sqlite3-shm
 .env
 .env.*
+
+# Web frontend dependencies and build outputs
+/web/node_modules/
+/web/dist/
+/services/sandboxd/target/
