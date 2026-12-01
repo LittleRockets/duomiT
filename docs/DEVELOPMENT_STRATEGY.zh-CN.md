@@ -707,6 +707,17 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 
 建立四个真正独立的能力域外壳，并让它们通过契约完成一个真实目标，而不是把旧固定链改名。
 
+### 当前实现进度
+
+2026 年 12 月 1 日完成 **P4 切片 1（四能力域联邦与 AgentExperience 端口）**：
+
+- 新增 [ADR-0002](./adr/0002-agent-experience-integration.zh-CN.md) 固化 `AgentExperience` 集成边界：按 `(organization_id, domain)` 隔离经验命名空间、内核零第三方依赖、完成 ≠ 成功、外部 `.exp` 包挂载默认进入隔离区（`quarantined`）。
+- 新增 `src/duomit/experience_port.py`：提供 `ExperiencePort` 契约、零依赖 SQLite 参考实现 `ReferenceExperienceStore`（含 `candidate → validated → active` 生命周期、隔离、`ABSTAINED` 与带 SHA-256 校验的 `.exp` 导出/挂载）以及可选桥接器 `AgentExperienceAdapter`。
+- 新增 `src/duomit/capability_domains.py`：建立 `NeedDomain`（`need/clarify@1`）、`WorkflowDomain`（`workflow/design@1`）、`BuilderDomain`（由 Build 正式更名重构，`builder/assemble@1`）与模拟 `RunDomain`（`run/execute@1`）四个独立能力域外壳、`CapabilityFederation` 契约发现注册表、`CrossDomainCoordinator`（原生支持重入、同阶段并行、合法省略、缺失兼容能力时安全暂停与注册后从检查点恢复、以及替换能力单元不改语义），以及与 `BuilderDomain` 明确区分的 `EnterpriseBuilderView`。
+- 自动化测试 `tests/test_experience_port.py` 与 `tests/test_capability_domains.py` 已覆盖 P4 全部 7 项核心验收场景。
+
+后续 P4 切片将继续把 P3 人工草案修改 Diff 与独立验收证据自动接入四域 `ExperiencePort`，并补充 Go/Python 跨语言契约夹具。
+
 ### 工作包
 
 - 为 Need、Workflow、Builder、Run 分别建立标识、状态、契约、事件、评测接口、经验候选和版本边界。
