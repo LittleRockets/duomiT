@@ -772,6 +772,43 @@ P0 只有在支持环境全量测试有明确结论、迁移清单完成、证�
 
 后续生产化工作仍包含 Rust `sandboxd` 进程代理与 OCI / gVisor 容器运行时适配器（复用同一 `SandboxAdapter` 契约与安全负例测试）。
 
+---
+
+## 2026-12-01 架构回顾与实质化整改计划（R1–R4）
+
+### 回顾性审计结论
+
+截至 2026 年 12 月 1 日（P2–P5 参考内核完成，242 项测试通过），对照[核心框架与开发纲领](./CORE_FRAMEWORK.zh-CN.md)和[ADR-0001](./adr/0001-controlled-polyglot-stack.zh-CN.md)复盘，识别出以下核心落差：
+
+| 范围 | 当前状态 | 问题与偏离 |
+| --- | --- | --- |
+| P2 组织身份 | 本地登录、邀请、会话、撤权闭环完成 | 尚非生产身份系统（缺 OIDC/SSO、设备信任、TLS 网关） |
+| P3 组织与 Workflow | 层级、草案审批、DAG、验收、事件重建、母子汇总完整 | 前端未呈现 DAG 与双模式画布；`executor_type="agent"` 任务尚未自动触发 P4/P5 实质执行 |
+| P4 能力域联邦 | 四域契约、替换、暂停、经验生命周期和 HTTP 已实现 | 仍是同进程 Python 占位，未接入真实 Tool/MCP/Skill/Agent 编排，也未接真实 LLM 与 `AgentExperience` 运行时 |
+| P5 Execution Grant | 授权、撤销、回执、幂等与对账账本完整 | `IsolatedDirectorySandboxAdapter` 只是临时目录校验，不是 OS/容器级安全沙盒，尚未执行真实隔离工作负载 |
+| 产品界面 | 单文件 `access.html` 风格统一 | P4/P5 无操作与证据界面，P3 高级能力未显露，单文件已逼近可维护上限 |
+| 部署与生产 | 纯 Python + SQLite + 原生 HTML | 尚未落地 Docker Compose、PostgreSQL、React/Vite、Go 控制面与 Rust `sandboxd` |
+
+**核心整改原则**：暂停继续在 Python 单体中堆砌新的抽象概念验证模块，转入 **R1–R4 实质化整改**——让“领导下达任务 → 员工启动 duomiT → Need 定约束 → Workflow 编排 MCP/Skill/Agent → Builder 实质生产 → Run 测试交付并触发下游部门（如采购对接厂家）→ 沉淀经验”成为真正可跑通、可隔离、可操作的活系统。
+
+### 整改路线（R1–R4）
+
+1. **R1：Tool / MCP / Skill / Agent 注册目录 + Builder 实质生产 + Run 跨部门交付流转（打通 P3 → P4 → P5 真实业务闭环）**
+   - 建立受控的 `Tool / MCP / Skill / Agent` 能力目录（如文档/代码生成、CAD/SolidWorks MCP 适配器接口、外部连接器契约），让 `Workflow` 节点显式绑定 `tool_refs` / `mcp_refs` / `skill_refs` / `agent_role` 与人工确认点；
+   - 升级 `BuilderDomain` 从“空壳规格”变为**实质产出引擎**：根据 Workflow 节点调用真实 LLM API（复用 `api_models.py` / `builder_llm.py`，无 Key 时支持确定性离线模式）及已注册 Tool/MCP 适配器，产出真实可读、可校验的 Artifact（需求规格、设计文档、代码/参数化脚本、图纸交付包）；
+   - 升级 `RunDomain` 与 P3 联动：当 P3 `executor_type="agent"` 任务解锁时自动签发 `ExecutionGrant` 驱动实质执行与测试校验，挂载不可变 `SubmitTaskArtifact` 与 `ExecutionReceipt` 并提交人工验收；验收通过后支持**跨部门下游流转**（例如设计部定稿后自动向采购部发起下游定制 Workflow 并携带已验收 Artifact 摘要），随后把真实证据写入 `ExperiencePort`（同时跑通 `AgentExperienceAdapter` 真实集成测试）。
+2. **R2：真实容器安全沙盒（OCI / Docker 适配器 → Rust `sandboxd`）**
+   - 实现遵循同一 `SandboxAdapter` 契约的 `DockerSandboxAdapter`（`--network=none`、只读挂载 `inputs:ro`、CPU/内存/PIDs/超时硬限制、临时输出卷、退出 `--rm` 强制清理），在真实容器中运行受限任务并通过 `run_sandbox_adapter_conformance` 与全部安全攻击负例；
+   - 随后按 ADR-0001 以 Rust `sandboxd` 封装 OCI / gVisor 策略强制与签名回执。
+3. **R3：正式 Web 前端（`web/`：TypeScript + React + Vite）**
+   - 冻结单文件 `access.html`，按[UI 设计规则](./UI_DESIGN_GUIDE.zh-CN.md)新建 `web/` 正式前端，一次补齐所有可见操作与证据界面：
+     - P3：员工任务执行台（一键启动四域协同 / 人工微调 / 从 0 搭建可拖拽 DAG 草案画布 + Tool/MCP/Skill 节点配置 + AI 建议侧栏）与分层项目看板；
+     - P4：四能力域联邦、Tool/MCP 目录与 `AgentExperience` 候选验证/激活/`.exp` 导出挂载台；
+     - P5：Execution Grant 签发、声明权限 vs. 实测回执对照与对账审计视图。
+4. **R4：受控多语言与专属单组织生产部署（Docker Compose + PostgreSQL + Go 控制面）**
+   - 建立 Docker Compose + PostgreSQL 专属部署基座（替换单机 SQLite）；
+   - 基于 `protos/duomit/capability/v1/capability.proto` 切出 Go 控制面网关与 Workflow/Run 权威服务，Python 3.14+ 专职承担 Need / Builder / LLM / `AgentExperience` 智能能力单元，通过跨进程 gRPC 跑通 `run_provider_conformance_suite`。
+
 ### 工作包
 
 - Execution Grant 契约、有效期、撤销、预算、网络、Artifact、工具、密钥和副作用范围。
