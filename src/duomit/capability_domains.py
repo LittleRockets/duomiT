@@ -96,8 +96,9 @@ class BaseCapabilityDomain:
         self._experience = experience_port or ReferenceExperienceStore()
         self._lock = RLock()
         self._private_evidence: list[dict] = []
-        self._invocations = 0
-        self._successes = 0
+        self._metrics_by_organization: dict[str, dict[str, int]] = {}
+        self._candidate_deltas: dict[str, dict] = {}
+        self._verified_evidence_ids: set[str] = set()
 
     def invoke(self, invocation: CapabilityInvocation) -> CapabilityResult:
         require(invocation.capability_id == self.contract.capability_id,
@@ -112,10 +113,10 @@ class BaseCapabilityDomain:
             self._experience.observe(run, "experience.advice_offered",
                                      {"count": len(advice.items)})
         status, output, delta, needs_reentry = self._execute(invocation, advice.items)
-        verified = status == "succeeded"
         evidence_id = uuid.uuid4().hex
         evidence = {
             "evidence_id": evidence_id,
+            "organization_id": invocation.organization_id,
             "domain": self.domain,
             "provider_id": self.provider_id,
             "capability_id": self.contract.capability_id,
@@ -127,16 +128,19 @@ class BaseCapabilityDomain:
             "occurred_at": _now_iso(),
         }
         completion = self._experience.complete_run(
-            run, verified_success=verified,
-            result_summary=f"{self.domain}:{status}",
+            run, verified_success=False,
+            result_summary=f"Provider reported {self.domain}:{status}; independent verification pending",
             baseline_version=self.contract.version,
-            candidate_delta=delta if verified else None,
+            candidate_delta=None,
             evidence_refs=(evidence_id,),
         )
         with self._lock:
-            self._invocations += 1
-            if verified:
-                self._successes += 1
+            metrics = self._metrics_by_organization.setdefault(
+                invocation.organization_id, {"invocations": 0, "verified_outcomes": 0}
+            )
+            metrics["invocations"] += 1
+            if status == "succeeded" and delta:
+                self._candidate_deltas[evidence_id] = dict(delta)
             self._private_evidence.append(evidence)
         return CapabilityResult(
             domain=self.domain,
@@ -150,6 +154,73 @@ class BaseCapabilityDomain:
             reentry_capability_id=self.contract.capability_id if needs_reentry else None,
         )
 
+    def verify_outcome(
+        self, result: CapabilityResult, *, organization_id: str,
+        verifier_id: str, passed: bool, note: str = "",
+        verification_refs: tuple[str, ...] = (),
+    ) -> dict:
+        """Record an independent decision; provider success alone is never verification."""
+        identifier(organization_id)
+        identifier(verifier_id)
+        require(type(passed) is bool, "Verification decision must be boolean")
+        require(result.domain == self.domain and result.provider_id == self.provider_id,
+                "Verification result does not belong to this provider")
+        evidence_id = result.evidence.get("evidence_id")
+        identifier(evidence_id)
+        require(result.evidence.get("organization_id") == organization_id,
+                "Verification organization does not match evidence ownership")
+        require(result.evidence.get("output_digest") == digest(result.output),
+                "Capability output no longer matches its evidence digest")
+        with self._lock:
+            known = any(item["evidence_id"] == evidence_id for item in self._private_evidence)
+            require(known, "Capability evidence is not owned by this provider")
+            if evidence_id in self._verified_evidence_ids:
+                raise DuomitError("CONFLICT", "Capability evidence already has a verification decision")
+            delta = self._candidate_deltas.get(evidence_id)
+            if passed:
+                require(result.status == "succeeded" and delta is not None,
+                        "Only a successful result with a concrete delta can be verified")
+            self._verified_evidence_ids.add(evidence_id)
+
+        verification_run = self._experience.start_run(
+            organization_id, self.domain, self.contract.capability_id,
+            f"verify:{evidence_id}",
+        )
+        self._experience.observe(verification_run, "capability.outcome_verified", {
+            "evidence_id": evidence_id,
+            "verifier_id": verifier_id,
+            "passed": passed,
+            "note": note,
+        })
+        if not passed:
+            self._experience.record_feedback(
+                verification_run, accepted=False,
+                note=note or "Independent verification failed",
+            )
+        completion = self._experience.complete_run(
+            verification_run,
+            verified_success=passed,
+            result_summary=note or (
+                "Independent verification passed" if passed
+                else "Independent verification failed"
+            ),
+            baseline_version=self.contract.version,
+            candidate_delta=delta if passed else None,
+            evidence_refs=tuple(dict.fromkeys((evidence_id, *verification_refs))),
+        )
+        if passed:
+            with self._lock:
+                metrics = self._metrics_by_organization.setdefault(
+                    organization_id, {"invocations": 0, "verified_outcomes": 0}
+                )
+                metrics["verified_outcomes"] += 1
+        return {
+            "evidence_id": evidence_id,
+            "passed": passed,
+            "verifier_id": verifier_id,
+            "candidate_experience_id": completion["candidate_experience_id"],
+        }
+
     def _execute(self, invocation: CapabilityInvocation,
                  advice_items: tuple[dict, ...]) -> tuple[str, dict, dict | None, bool]:
         raise NotImplementedError
@@ -162,9 +233,13 @@ class BaseCapabilityDomain:
         return items
 
     def strength_vector(self, organization_id: str) -> dict:
+        identifier(organization_id)
         with self._lock:
-            total = self._invocations
-            ok = self._successes
+            metrics = self._metrics_by_organization.get(
+                organization_id, {"invocations": 0, "verified_outcomes": 0}
+            )
+            total = metrics["invocations"]
+            ok = metrics["verified_outcomes"]
         active = self._experience.list_experiences(organization_id, self.domain, state="active")
         candidates = self._experience.list_experiences(organization_id, self.domain, state="candidate")
         return {
@@ -173,6 +248,7 @@ class BaseCapabilityDomain:
             "capability_id": self.contract.capability_id,
             "version": self.contract.version,
             "invocations": total,
+            "verified_outcomes": ok,
             "verified_pass_rate": round(ok / total, 4) if total else 0.0,
             "active_experiences": len(active),
             "candidate_experiences": len(candidates),
@@ -189,8 +265,23 @@ class BaseCapabilityDomain:
                 capability_id=self.contract.capability_id,
                 payload=case["payload"],
             ))
-            if result.status == case.get("expected_status", "succeeded"):
+            expected_output = case.get("expected_output", {})
+            matched = (
+                result.status == case.get("expected_status", "succeeded")
+                and all(result.output.get(key) == value
+                        for key, value in expected_output.items())
+            )
+            if matched:
                 passed += 1
+                if result.status == "succeeded":
+                    self.verify_outcome(
+                        result,
+                        organization_id=organization_id,
+                        verifier_id=f"benchmark-{self.domain}",
+                        passed=True,
+                        note=f"Benchmark fixture {idx} matched expected status and output",
+                        verification_refs=(f"fixture-{idx}",),
+                    )
         return {
             "domain": self.domain,
             "provider_id": self.provider_id,
@@ -388,6 +479,7 @@ class CrossDomainExecution:
     missing_capability_id: str | None = None
     completed_steps: list[dict] = field(default_factory=list)
     outputs_by_step: dict[str, dict] = field(default_factory=dict)
+    enterprise_experience_candidate_id: str | None = None
 
 
 class CrossDomainCoordinator:
@@ -438,6 +530,50 @@ class CrossDomainCoordinator:
             execution, clarification_resolver=clarification_resolver,
             max_reentries=max_reentries,
         )
+
+    def verify_execution(self, execution_id: str, *, verifier_id: str,
+                         passed: bool, note: str = "") -> dict:
+        """Turn a completed cross-domain result into enterprise experience only after review."""
+        identifier(verifier_id)
+        require(type(passed) is bool, "Verification decision must be boolean")
+        with self._lock:
+            execution = self._executions.get(execution_id)
+        if execution is None:
+            raise DuomitError("NOT_FOUND", "Cross-domain execution is not available")
+        if execution.state != "completed":
+            raise DuomitError("CONFLICT", "Only a completed execution can be verified")
+        if execution.enterprise_experience_candidate_id is not None:
+            raise DuomitError("CONFLICT", "Cross-domain execution is already verified")
+        run = self._enterprise_experience.start_run(
+            execution.organization_id, "enterprise", "workflow/cross_domain@1",
+            f"verify:{execution.workflow_id}",
+        )
+        self._enterprise_experience.observe(run, "enterprise.execution_verified", {
+            "execution_id": execution.execution_id,
+            "verifier_id": verifier_id,
+            "passed": passed,
+            "note": note,
+        })
+        completion = self._enterprise_experience.complete_run(
+            run,
+            verified_success=passed,
+            result_summary=note or (
+                "Cross-domain execution independently verified"
+                if passed else "Cross-domain execution verification failed"
+            ),
+            candidate_delta={
+                "domains_used": sorted({s["domain"] for s in execution.completed_steps}),
+                "stage_count": len(execution.stages),
+                "providers": sorted({s["provider_id"] for s in execution.completed_steps}),
+            } if passed else None,
+            evidence_refs=tuple(s["evidence_id"] for s in execution.completed_steps),
+        )
+        execution.enterprise_experience_candidate_id = completion["candidate_experience_id"]
+        return {
+            "execution_id": execution.execution_id,
+            "passed": passed,
+            "candidate_experience_id": completion["candidate_experience_id"],
+        }
 
     def _execute_step(self, execution: CrossDomainExecution, step: dict,
                       provider: BaseCapabilityDomain,
@@ -529,19 +665,16 @@ class CrossDomainCoordinator:
             execution.next_stage_index += 1
 
         execution.state = "completed"
-        # Record cross-domain enterprise experience candidate separately from per-domain stores.
+        # Completion is evidence, not independent verification. It must not self-create
+        # enterprise experience merely because every provider reported success.
         run = self._enterprise_experience.start_run(
             execution.organization_id, "enterprise", "workflow/cross_domain@1",
             execution.workflow_id,
         )
         self._enterprise_experience.complete_run(
-            run, verified_success=True,
+            run, verified_success=False,
             result_summary=f"Completed {len(execution.completed_steps)} cross-domain invocations",
-            candidate_delta={
-                "domains_used": sorted({s["domain"] for s in execution.completed_steps}),
-                "stage_count": len(execution.stages),
-                "providers": sorted({s["provider_id"] for s in execution.completed_steps}),
-            },
+            candidate_delta=None,
             evidence_refs=tuple(s["evidence_id"] for s in execution.completed_steps),
         )
         return execution

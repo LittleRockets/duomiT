@@ -74,9 +74,16 @@ class CapabilityDomainsP4Tests(unittest.TestCase):
         self.assertTrue(execution.outputs_by_step["s_run"]["simulated"])
         self.assertEqual(execution.outputs_by_step["s_run"]["side_effects"], [])
 
-        enterprise_view = EnterpriseBuilderView(self.federation, self.experience).snapshot("org-1")
-        self.assertEqual(enterprise_view["object_kind"], "enterprise_builder")
+        enterprise_view_before = EnterpriseBuilderView(self.federation, self.experience).snapshot("org-1")
+        self.assertEqual(enterprise_view_before["object_kind"], "enterprise_builder")
         self.assertEqual(self.builder.object_kind, "capability_domain")
+        # Completion alone never self-creates enterprise experience before independent review.
+        self.assertEqual(enterprise_view_before["enterprise_experiences"], [])
+        self.coordinator.verify_execution(
+            execution.execution_id, verifier_id="owner-1", passed=True,
+            note="Independently verified four-domain delivery",
+        )
+        enterprise_view = EnterpriseBuilderView(self.federation, self.experience).snapshot("org-1")
         self.assertEqual(len(enterprise_view["enterprise_experiences"]), 1)
         self.assertIn("builder/assemble@1", enterprise_view["capability_domains"])
 

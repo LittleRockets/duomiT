@@ -37,6 +37,7 @@ message CapabilityEvidence {
   string status = 8;
   string output_digest = 9;
   string occurred_at = 10;
+  string organization_id = 11;
 }
 
 message InvokeCapabilityResponse {

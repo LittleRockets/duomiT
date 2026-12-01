@@ -85,12 +85,24 @@ def run_provider_conformance_suite(provider: BaseCapabilityDomain) -> dict:
     ))
     validate_capability_io(cap_id, sample_payload, res_a)
     require(res_a.status == "succeeded", "Conformance baseline invocation must succeed")
+    verification = provider.verify_outcome(
+        res_a,
+        organization_id="conformance-org-a",
+        verifier_id="conformance-suite",
+        passed=True,
+        note="Public contract, output digest and baseline fixture verified",
+        verification_refs=("public-contract", "baseline-fixture"),
+    )
+    require(verification["candidate_experience_id"] is not None,
+            "Independent conformance verification did not create a candidate")
 
     # Verify organization isolation in strength/experience accounting.
     vec_a = provider.strength_vector("conformance-org-a")
     vec_b = provider.strength_vector("conformance-org-b")
-    require(vec_b["candidate_experiences"] == 0 and vec_b["active_experiences"] == 0,
-            "Provider leaked experience across organizations")
+    require(vec_b["invocations"] == 0 and vec_b["verified_outcomes"] == 0
+            and vec_b["candidate_experiences"] == 0
+            and vec_b["active_experiences"] == 0,
+            "Provider leaked metrics or experience across organizations")
 
     eval_report = provider.evaluate("conformance-org-a", [
         {"payload": sample_payload, "expected_status": "succeeded"},
